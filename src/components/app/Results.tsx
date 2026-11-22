@@ -11,15 +11,17 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
-import { alertText } from "@/lib/core/alerts";
+import { alertText, planAlerts } from "@/lib/core/alerts";
 import type { Itinerary } from "@/lib/core/router";
 import { type Lang, t } from "@/lib/i18n";
 import { type Choice, chosen, transitCard, useApp } from "@/lib/store/app";
+import { useNotes } from "@/lib/store/notify";
 import { clock, dur, mm, rupiah, summaryModes } from "./format";
 import { useGL } from "./gl/store";
 import { LegList, RainStrip } from "./Itinerary";
 import { LeaveLater } from "./LeaveLater";
 import { AnimatedNumber, Duration, rise, spring, stagger } from "./motion";
+import { TravelPicker } from "./TravelPicker";
 
 export const BETA_STEPS = [0, 0.5, 1, 2, 4];
 
@@ -114,14 +116,15 @@ function OptionCard({
             </motion.span>
           ))}
         </motion.div>
-        <div className="mt-2 flex items-center gap-1 text-sm">
+        {/* the number never wraps; the label goes under it on a narrow card */}
+        <div className="mt-2 flex flex-wrap items-center gap-x-1 text-sm">
           <CloudRain
-            className={`size-4 ${it.dose >= 0.05 ? "text-blue-600" : "text-slate-400"}`}
+            className={`size-4 shrink-0 ${it.dose >= 0.05 ? "text-blue-600" : "text-slate-400"}`}
           />
-          <span className="font-semibold">
+          <span className="font-semibold whitespace-nowrap">
             <AnimatedNumber value={it.dose} format={(v) => mm(v)} />
           </span>
-          <span className="truncate text-xs text-slate-500">
+          <span className="text-xs whitespace-nowrap text-slate-500">
             {t(lang, "rainDose")}
           </span>
         </div>
@@ -223,12 +226,62 @@ const TONE = {
   shift: "bg-sky-50 text-sky-950 dark:bg-sky-950/40 dark:text-sky-100",
 };
 
+/**
+ * Riding a motorcycle into rain: tell the rider to put the raincoat on
+ * before leaving, when, how hard and for how long it rains on the way, and,
+ * when they went against the recommendation, why the recommendation is drier.
+ */
+function raincoat(
+  it: Itinerary,
+  rec: Itinerary | null,
+  lang: Lang,
+): { title: string; body: string; why: string | null } | null {
+  const ride = it.legs.filter((g) => g.kind === "moto");
+  if (!ride.length) return null;
+  const wet = ride.filter((g) => g.rain >= 0.5);
+  if (!wet.length) return null;
+  const a = planAlerts(it)[0];
+  const peak = Math.max(...ride.map((g) => g.rain), a?.peak ?? 0);
+  const startAt = a?.meetAt ?? wet[0].t0;
+  const wetMin = Math.round(wet.reduce((s, g) => s + g.minutes, 0));
+  const id = lang === "id";
+  const word =
+    peak >= 10
+      ? id
+        ? "hujan lebat"
+        : "heavy rain"
+      : peak >= 5
+        ? id
+          ? "hujan sedang"
+          : "moderate rain"
+        : id
+          ? "hujan ringan"
+          : "light rain";
+  const other =
+    rec && rec !== it && rec.legs.every((g) => g.kind !== "moto") ? rec : null;
+  return {
+    title: id
+      ? "Pakai jas hujan sebelum berangkat"
+      : "Put your raincoat on before you leave",
+    body: id
+      ? `${word[0].toUpperCase()}${word.slice(1)} (sampai ${peak.toFixed(0)} mm/jam) mulai ${clock(startAt)} — sekitar ${wetMin} menit kehujanan, ${mm(it.dose)} air hujan. Bungkus HP & tas, nyalakan lampu, jaga jarak rem.`
+      : `${word[0].toUpperCase()}${word.slice(1)} (up to ${peak.toFixed(0)} mm/h) from ${clock(startAt)} — about ${wetMin} min in the rain, ${mm(it.dose)} of rain. Cover your phone and bag, lights on, leave braking room.`,
+    why: other
+      ? id
+        ? `Rekomendasi kami lebih kering: ${mm(other.dose)} vs ${mm(it.dose)}, ${Math.round(other.minutes - it.minutes)} menit lebih lama.`
+        : `Our pick is drier: ${mm(other.dose)} vs ${mm(it.dose)}, ${Math.round(other.minutes - it.minutes)} min longer.`
+      : null,
+  };
+}
+
 export function Results({ onReplan }: { onReplan: (beta: number) => void }) {
-  const { lang, result, choice, set, beta, setPrefs, from, to } = useApp();
+  const { lang, result, choice, set, beta, setPrefs, from, to, modes } =
+    useApp();
   const [why, setWhy] = useState(false);
   const [shared, setShared] = useState(false);
   if (!result) return null;
   const it = chosen(result, choice);
+  const coat = it ? raincoat(it, result.weatherAware, lang) : null;
   const tr = transitCard(result);
   const pick = (c: Choice) => set({ choice: c });
   const line = explainLine(lang, beta >= BETA_STEPS[BETA_STEPS.length - 1]);
@@ -260,6 +313,27 @@ export function Results({ onReplan }: { onReplan: (beta: number) => void }) {
       animate="show"
       className="space-y-3"
     >
+      {modes.length > 0 &&
+        !result.options.transit0 &&
+        !result.options.transitB && (
+          <motion.div
+            variants={rise}
+            className="flex items-center gap-2 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-900"
+          >
+            <span className="flex-1">
+              {lang === "id"
+                ? "Moda yang kamu pilih tidak menjangkau rute ini."
+                : "The lines you picked don't reach this trip."}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPrefs({ modes: [] })}
+              className="shrink-0 rounded-full bg-amber-900 px-3 py-1 text-xs font-semibold text-white"
+            >
+              {lang === "id" ? "Pakai semua moda" : "Use all modes"}
+            </button>
+          </motion.div>
+        )}
       {result.offline && (
         <motion.p
           variants={rise}
@@ -285,6 +359,10 @@ export function Results({ onReplan }: { onReplan: (beta: number) => void }) {
           </motion.p>
         )}
       </AnimatePresence>
+
+      <motion.div variants={rise}>
+        <TravelPicker id="res" />
+      </motion.div>
 
       <motion.div layout className="flex gap-2">
         <OptionCard
@@ -321,6 +399,45 @@ export function Results({ onReplan }: { onReplan: (beta: number) => void }) {
           )}
         </AnimatePresence>
       </motion.div>
+
+      {result.price?.longOjek && result.options.moto && (
+        <motion.button
+          variants={rise}
+          type="button"
+          aria-pressed={choice === "moto"}
+          onClick={() => pick("moto")}
+          className={`flex w-full items-center gap-3 rounded-2xl border px-3 py-2.5 text-left transition-colors ${choice === "moto" ? "border-orange-500 bg-orange-50 dark:bg-orange-950/40" : "border-slate-200 dark:border-slate-800"}`}
+        >
+          <span className="text-2xl leading-none">🛵</span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-semibold">
+              {lang === "id" ? "Ojek sampai tujuan" : "Ojek all the way"}
+            </span>
+            <span className="block text-xs text-slate-500">
+              {lang === "id"
+                ? "Mahal untuk jarak sejauh ini: kami sarankan naik ojek ke halte/stasiun terdekat lalu lanjut transportasi umum."
+                : "Pricey this far: we suggest an ojek to the nearest halte or station, then public transport."}
+            </span>
+          </span>
+          <span className="shrink-0 text-right">
+            <span className="block text-sm font-bold tabular-nums">
+              {dur(result.options.moto.minutes, lang)}
+            </span>
+            <span className="block text-xs font-semibold text-orange-600">
+              {rupiah(result.options.moto.fare)}
+            </span>
+          </span>
+        </motion.button>
+      )}
+
+      {(result.alternatives?.length ?? 0) > 0 && (
+        <Combos
+          alts={result.alternatives}
+          choice={choice}
+          onPick={pick}
+          lang={lang}
+        />
+      )}
 
       <motion.div
         variants={rise}
@@ -433,17 +550,40 @@ export function Results({ onReplan }: { onReplan: (beta: number) => void }) {
 
       {it && <LegList it={it} lang={lang} />}
 
+      {coat && (
+        <motion.div
+          variants={rise}
+          className="flex gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 p-3 text-sm dark:border-amber-800 dark:bg-amber-950/30"
+        >
+          <span className="text-2xl leading-none">🧥</span>
+          <div className="space-y-1">
+            <p className="font-bold leading-tight">{coat.title}</p>
+            <p className="text-slate-700 dark:text-slate-300">{coat.body}</p>
+            {coat.why && <p className="text-xs text-slate-500">{coat.why}</p>}
+          </div>
+        </motion.div>
+      )}
+
       {it && (
         <motion.button
           variants={rise}
           type="button"
           whileTap={{ scale: 0.98 }}
-          onClick={() =>
+          onClick={() => {
+            if (coat)
+              useNotes.getState().push({
+                key: `coat-${it.depart}`,
+                kind: "rain",
+                level: "major",
+                at: Date.now(),
+                title: coat.title,
+                body: coat.body,
+              });
             set({
               trip: { startedAt: Date.now(), speed: 1, choice },
               sheet: "trip",
-            })
-          }
+            });
+          }}
           className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-sky-600 font-semibold text-white shadow-lg shadow-sky-600/30"
         >
           <Navigation className="size-5" />
@@ -492,6 +632,83 @@ export function Results({ onReplan }: { onReplan: (beta: number) => void }) {
           </motion.div>
         )}
       </AnimatePresence>
+    </motion.div>
+  );
+}
+
+/** the other ways to ride it, all running at this departure */
+function Combos({
+  alts,
+  choice,
+  onPick,
+  lang,
+}: {
+  alts: { it: Itinerary }[];
+  choice: Choice;
+  onPick: (c: Choice) => void;
+  lang: Lang;
+}) {
+  return (
+    <motion.div
+      variants={rise}
+      className="rounded-2xl border border-slate-200 p-2 dark:border-slate-800"
+    >
+      <div className="px-1 pb-1 text-xs font-semibold text-slate-500">
+        {lang === "id"
+          ? "Kombinasi lain yang jalan sekarang"
+          : "Other combinations running now"}
+      </div>
+      <ul className="space-y-1">
+        {alts.map(({ it }, i) => {
+          const c = `alt${i}` as Choice;
+          const active = choice === c;
+          const rides = it.legs.filter((g) => g.kind === "ride");
+          const stops = rides.reduce((n, g) => n + (g.stops ?? 0), 0);
+          return (
+            <li key={c}>
+              <button
+                type="button"
+                aria-pressed={active}
+                onClick={() => onPick(c)}
+                className={`flex w-full items-center gap-2 rounded-xl px-2 py-2 text-left transition-colors ${active ? "bg-blue-50 ring-2 ring-blue-500 dark:bg-blue-950" : "hover:bg-slate-50 dark:hover:bg-slate-900"}`}
+              >
+                <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+                  {rides.map((g, k) => (
+                    <span
+                      key={`${g.route?.short}-${g.t0}`}
+                      className="inline-flex items-center gap-1"
+                    >
+                      {k > 0 && <span className="text-slate-400">›</span>}
+                      <span
+                        className="rounded px-1.5 py-0.5 text-[11px] font-bold text-white"
+                        style={{ background: g.route?.color ?? "#0ea5e9" }}
+                      >
+                        {g.route?.short}
+                      </span>
+                    </span>
+                  ))}
+                  <span className="w-full text-[11px] text-slate-500">
+                    {clock(it.depart)} → {clock(it.arrive)} · {stops}{" "}
+                    {lang === "id" ? "halte" : "stops"} · {it.transfers}×{" "}
+                    {lang === "id" ? "transit" : "transfer"} ·{" "}
+                    {Math.round(it.walkMin)}{" "}
+                    {lang === "id" ? "mnt jalan" : "min walk"}
+                    {it.dose >= 0.05 ? ` · ☂ ${mm(it.dose)}` : ""}
+                  </span>
+                </span>
+                <span className="shrink-0 text-right">
+                  <span className="block text-sm font-bold tabular-nums">
+                    {dur(it.minutes, lang)}
+                  </span>
+                  <span className="block text-[11px] text-slate-500">
+                    {rupiah(it.fare)}
+                  </span>
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
     </motion.div>
   );
 }

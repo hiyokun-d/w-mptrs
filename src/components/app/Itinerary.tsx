@@ -3,13 +3,15 @@
 import {
   Bike,
   Bus,
+  ChevronDown,
   Clock,
   CloudRain,
   Footprints,
   TrainFront,
   Umbrella,
 } from "lucide-react";
-import { motion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
+import { useState } from "react";
 import type { Itinerary, Leg } from "@/lib/core/router";
 import { type Lang, t } from "@/lib/i18n";
 import {
@@ -148,6 +150,9 @@ export function LegList({ it, lang }: { it: Itinerary; lang: Lang }) {
                 </span>
               )}
             </div>
+            {g.kind === "ride" && g.via && g.via.length > 0 && (
+              <Stops via={g.via} color={g.route?.color} lang={lang} />
+            )}
           </motion.li>
         );
       })}
@@ -161,5 +166,67 @@ export function LegList({ it, lang }: { it: Itinerary; lang: Lang }) {
         </span>
       </motion.li>
     </motion.ol>
+  );
+}
+
+/** the stops of a ride: count and the first one, tap for every stop */
+function Stops({
+  via,
+  color,
+  lang,
+}: {
+  via: { name: string; t: number }[];
+  color?: string;
+  lang: Lang;
+}) {
+  const [open, setOpen] = useState(false);
+  const last = via.length - 1;
+  return (
+    <div className="mt-1 text-xs">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+        className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200"
+      >
+        {last === 0
+          ? lang === "id"
+            ? "Turun di halte berikutnya"
+            : "Get off at the next stop"
+          : `${lang === "id" ? "Berikutnya" : "Next"}: ${via[0].name}`}
+        <ChevronDown
+          className={`size-3 transition-transform ${open ? "rotate-180" : ""}`}
+        />
+      </button>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.ol
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={spring.snappy}
+            className="mt-1.5 overflow-hidden border-l-2 pl-3"
+            style={{ borderColor: color ?? "#0ea5e9" }}
+          >
+            {via.map((v, i) => (
+              <li
+                key={`${v.name}-${v.t}`}
+                className={`flex justify-between gap-2 py-0.5 ${i === last ? "font-semibold text-slate-900 dark:text-white" : "text-slate-500"}`}
+              >
+                <span className="truncate">
+                  {v.name}
+                  {i === last
+                    ? lang === "id"
+                      ? " · turun"
+                      : " · get off"
+                    : ""}
+                </span>
+                <span className="shrink-0 tabular-nums">{clock(v.t)}</span>
+              </li>
+            ))}
+          </motion.ol>
+        )}
+      </AnimatePresence>
+    </div>
   );
 }

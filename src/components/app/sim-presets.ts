@@ -271,6 +271,8 @@ export const HOME_DEMOS = [
 export function presetState(p: Preset) {
   // test settings apply to this session only; saved preferences stay
   return {
+    // a preset is a simulation
+    mode: "sim" as const,
     from: p.from,
     to: p.to,
     result: null,

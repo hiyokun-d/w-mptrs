@@ -63,6 +63,13 @@ export interface NetworkFile {
   patterns: Pattern[];
   /** explicit transfers [stopA, stopB, seconds, sheltered 0/1] */
   transfers: [number, number, number, number][];
+  /**
+   * Footpaths measured on the street network (scripts/real-footpaths.ts):
+   * [stopA, stopB, metres], metres −1 when there is no walk between them
+   * (a river, a rail line, a fenced compound). Pairs not listed fall back to
+   * the straight line.
+   */
+  walks?: [number, number, number][];
 }
 
 export const WALK_MPS = 5 / 3.6;
@@ -89,6 +96,11 @@ export function haversine(
 
 export function walkSeconds(meters: number): number {
   return (meters * WALK_DETOUR) / WALK_MPS;
+}
+
+/** seconds for metres already measured along streets (no detour factor) */
+export function streetWalkSeconds(meters: number): number {
+  return meters / WALK_MPS;
 }
 
 /** Footpath between two stops: walking seconds and whether it is sheltered. */
@@ -130,15 +142,29 @@ export class Network {
       });
     });
     this.foot = Array.from({ length: this.n }, () => []);
+    const real = new Map<number, number>();
+    for (const [a, b, m] of file.walks ?? []) {
+      real.set(a * this.n + b, m);
+      real.set(b * this.n + a, m);
+    }
     for (let i = 0; i < this.n; i++) {
       for (const j of this.near(s.lat[i], s.lng[i], FOOTPATH_MAX_M)) {
         if (j.stop === i) continue;
         const sameHalte = s.parent[i] >= 0 && s.parent[i] === s.parent[j.stop];
+        // moving between platforms of one halte is a short, roofed walk
+        if (sameHalte) {
+          this.foot[i].push({ to: j.stop, sec: 60, sheltered: true });
+          continue;
+        }
+        // measured on the streets when we can: no transfer through a wall,
+        // and none at all where the streets don't connect the two stops
+        const m = real.get(i * this.n + j.stop);
+        if (m !== undefined && m < 0) continue;
+        if (m !== undefined && m > FOOTPATH_MAX_M * 2) continue;
         this.foot[i].push({
           to: j.stop,
-          // moving between platforms of one halte is a short, roofed walk
-          sec: sameHalte ? 60 : walkSeconds(j.meters),
-          sheltered: sameHalte,
+          sec: m !== undefined ? streetWalkSeconds(m) : walkSeconds(j.meters),
+          sheltered: false,
         });
       }
     }

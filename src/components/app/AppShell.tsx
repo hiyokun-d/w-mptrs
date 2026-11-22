@@ -5,8 +5,6 @@ import {
   ArrowLeft,
   CloudLightning,
   CloudRain,
-  Layers,
-  Radar,
   Settings,
   Sparkles,
   X,
@@ -25,12 +23,20 @@ import { RainField } from "@/lib/core/rainfield";
 import type { Point } from "@/lib/core/router";
 import { defaultLang, t } from "@/lib/i18n";
 import { db, getPref } from "@/lib/local/db";
-import { flushLog, planTrip, refreshCaches } from "@/lib/local/planner";
+import {
+  flushLog,
+  planTrip,
+  refreshCaches,
+  repairRoads,
+} from "@/lib/local/planner";
+import { startSensors, useSensors } from "@/lib/sensors/location";
 import { type Field, type Prefs, useApp } from "@/lib/store/app";
+import { useLiveData } from "@/lib/store/live";
 import { useNotes } from "@/lib/store/notify";
 import { clock } from "./format";
 import { useGL, webglOK } from "./gl/store";
 import { HowItWorks } from "./HowItWorks";
+import { HereCard, ModeSwitch } from "./LiveBits";
 import { LoadingPipeline } from "./LoadingPipeline";
 import { rise, Signature, sheetSwap, spring, stagger } from "./motion";
 import { PlaceSearch } from "./PlaceSearch";
@@ -41,6 +47,7 @@ import { SimMenu } from "./SimMenu";
 import { SCENARIO_META } from "./scenario-meta";
 import { HOME_DEMOS, presetState } from "./sim-presets";
 import { Inbox, Toasts } from "./Toasts";
+import { TravelPicker } from "./TravelPicker";
 import { TripView } from "./TripView";
 import { predictionNote } from "./tripNotes";
 
@@ -123,7 +130,6 @@ export function AppShell() {
     error,
     set,
     rainLayer,
-    radarLayer,
     rainOffsetMin,
     trip,
     pickOnMap,
@@ -132,7 +138,10 @@ export function AppShell() {
     depart,
     vot,
     maxOjek,
+    mode,
+    modes,
   } = app;
+  const real = mode === "real";
   const [grid, setGrid] = useState<RainGrid | null>(null);
   const gridRef = useRef<RainGrid | null>(null);
   const [glOn, setGlOn] = useState<boolean | null>(null);
@@ -168,21 +177,39 @@ export function AppShell() {
     (async () => {
       const keys: (keyof Prefs)[] = [
         "lang",
+        "mode",
         "beta",
         "moto",
+        "modes",
         "scenario",
         "rainLayer",
         "radarLayer",
+        "globe",
+        "buildings",
+        "poi",
+        "warnLayer",
+        "clouds",
+        "hexes",
+        "traffic",
         "vot",
         "maxOjek",
       ];
       const defaults: Prefs = {
         lang: defaultLang(),
+        mode: "real",
         beta: 1,
         moto: "ojek",
+        modes: [],
         scenario: "live",
         rainLayer: true,
         radarLayer: false,
+        globe: true,
+        buildings: true,
+        poi: true,
+        warnLayer: true,
+        clouds: true,
+        hexes: false,
+        traffic: false,
         vot: 500,
         maxOjek: 0,
       };
@@ -197,8 +224,11 @@ export function AppShell() {
       const q = new URLSearchParams(location.search);
       const f = parsePoint(q.get("from"));
       const to = parsePoint(q.get("to"));
+      const prefs = loaded as Partial<Prefs>;
+      // real mode never plans on a demo storm left over from last time
+      if (prefs.mode !== "sim") prefs.scenario = "live";
       set({
-        ...(loaded as Partial<Prefs>),
+        ...prefs,
         ...(f && to ? { from: f, to } : {}),
       });
       if (f && to) history.replaceState(null, "", "/");
@@ -209,6 +239,29 @@ export function AppShell() {
   useEffect(() => {
     document.documentElement.lang = lang;
   }, [lang]);
+
+  // real mode: GPS, compass and motion run; BMKG live data follows you
+  useEffect(() => {
+    if (ready && real) return startSensors();
+  }, [ready, real]);
+  useLiveData(ready && real, from);
+  // the first fix becomes the start, unless you already picked one
+  // only "do we have a fix yet": the shell must not re-render on every fix
+  const hasFix = useSensors((s) => !!s.fix);
+  const autoFrom = useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: hasFix fires this once the first fix lands
+  useEffect(() => {
+    const fix = useSensors.getState().fix;
+    if (!real || !fix || from || autoFrom.current) return;
+    autoFrom.current = true;
+    set({
+      from: {
+        lat: +fix.lat.toFixed(6),
+        lng: +fix.lng.toFixed(6),
+        name: lang === "id" ? "Lokasi saya" : "My location",
+      },
+    });
+  }, [real, hasFix, from, lang, set]);
 
   // rain grid now and every 10 minutes; clock ticks every 30 s
   useEffect(() => {
@@ -253,6 +306,7 @@ export function AppShell() {
           depart: s.depart ?? undefined,
           beta: b ?? s.beta,
           moto: s.moto,
+          modes: s.modes,
           scenario: s.scenario,
           vot: s.vot,
           maxOjek: s.maxOjek,
@@ -277,6 +331,10 @@ export function AppShell() {
           sheet: keep,
           choice: r.shift ? "weatherAware" : "fastest",
         });
+        // no flying: any ride still drawn as a straight line gets its road
+        void repairRoads(r).then((ok) => {
+          if (ok && useApp.getState().result === r) set({ result: { ...r } });
+        });
       } catch (e) {
         set({
           loading: false,
@@ -292,7 +350,7 @@ export function AppShell() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-plan only on these inputs
   useEffect(() => {
     if (ready && from && to && !trip) void run();
-  }, [ready, from, to, moto, scenario, depart, vot, maxOjek]);
+  }, [ready, from, to, moto, modes, scenario, depart, vot, maxOjek]);
 
   const edit = (f: Field) => set({ editing: f, sheet: "search" });
   const onTime = useCallback((t: number | null) => setTripPos(t), []);
@@ -320,7 +378,7 @@ export function AppShell() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="relative h-dvh w-full overflow-hidden bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <div className="relative h-dvh w-full overflow-clip bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
         <div className="absolute inset-0 z-0">
           {glOn === null ? null : glOn ? (
             <MapGL grid={grid} now={now} tripPos={tripPos} />
@@ -455,7 +513,9 @@ export function AppShell() {
                   </motion.button>
                 </div>
               </div>
-              <div className="pointer-events-auto mx-auto mt-2 flex max-w-xl items-start gap-2">
+              {/* never wider than the screen: on a narrow phone the depart
+                  picker shrinks and the demo pill keeps only its icon */}
+              <div className="pointer-events-auto mx-auto mt-2 flex max-w-xl min-w-0 items-start gap-2">
                 <select
                   aria-label={t(lang, "departAt")}
                   value={depart === null ? "" : String(depart)}
@@ -464,7 +524,7 @@ export function AppShell() {
                       depart: e.target.value ? Number(e.target.value) : null,
                     })
                   }
-                  className="h-8 rounded-full bg-white/95 px-3 text-xs shadow dark:bg-slate-900/95"
+                  className="h-8 max-w-[8.5rem] min-w-0 shrink truncate rounded-full bg-white/95 px-3 text-xs shadow dark:bg-slate-900/95"
                 >
                   <option value="">
                     {t(lang, "departAt")}: {t(lang, "now")}
@@ -489,31 +549,9 @@ export function AppShell() {
                     );
                   })}
                 </select>
+                <ModeSwitch />
                 <div className="flex-1" />
-                {(
-                  [
-                    ["rainLayer", rainLayer, Layers],
-                    ["radarLayer", radarLayer, Radar],
-                  ] as const
-                ).map(([k, on, Icon]) => (
-                  <motion.button
-                    key={k}
-                    type="button"
-                    whileTap={{ scale: 0.92 }}
-                    aria-pressed={on}
-                    onClick={() => app.setPrefs({ [k]: !on })}
-                    animate={{
-                      backgroundColor: on ? "#0284c7" : "rgba(255,255,255,.95)",
-                      color: on ? "#fff" : "#0f172a",
-                    }}
-                    transition={{ duration: 0.2 }}
-                    className="flex h-8 items-center gap-1 rounded-full px-3 text-xs shadow"
-                  >
-                    <Icon className="size-3.5" />{" "}
-                    <span className="hidden sm:inline">{t(lang, k)}</span>
-                  </motion.button>
-                ))}
-                <SimMenu />
+                {!real && <SimMenu />}
                 <Inbox lang={lang} />
               </div>
             </motion.div>
@@ -700,54 +738,67 @@ export function AppShell() {
                                     ? "Pilih tujuan. Kami bandingkan rute tercepat dengan rute yang paling sedikit kehujanan, pakai prakiraan hujan per 15 menit di sepanjang jalan."
                                     : "Pick a destination. We compare the fastest route with the one that keeps you driest, using 15-minute rain forecasts along the way."}
                                 </motion.p>
-                                <motion.p
-                                  variants={rise}
-                                  className="flex items-center gap-1 pt-1 text-[11px] font-semibold tracking-wide text-slate-500 uppercase"
-                                >
-                                  <CloudLightning className="size-3.5" />{" "}
-                                  {lang === "id"
-                                    ? "Demo cuaca"
-                                    : "Weather demos"}
-                                </motion.p>
-                                <motion.div
-                                  variants={rise}
-                                  className="-mx-4 flex snap-x gap-2 overflow-x-auto px-4 pb-1"
-                                >
-                                  {HOME_DEMOS.map((p) => {
-                                    const Icon = SCENARIO_META[p.scenario].icon;
-                                    return (
-                                      <motion.button
-                                        key={p.id}
-                                        type="button"
-                                        whileTap={{ scale: 0.96 }}
-                                        onClick={() => set(presetState(p))}
-                                        className="w-44 shrink-0 snap-start rounded-2xl border border-slate-200 p-2.5 text-left dark:border-slate-700"
-                                      >
-                                        <div className="flex items-center gap-1.5 text-xs leading-tight font-semibold">
-                                          <span className="text-base">
-                                            {p.emoji}
-                                          </span>
-                                          {p.name[lang]}
-                                        </div>
-                                        <div className="mt-0.5 truncate text-[11px] text-slate-500">
-                                          {p.from.name} → {p.to.name}
-                                        </div>
-                                        <div className="mt-1 line-clamp-3 text-[10.5px] leading-snug text-slate-500">
-                                          {p.check[lang]}
-                                        </div>
-                                        <div className="mt-1.5 flex items-center gap-1 text-[10px] text-sky-700 tabular-nums dark:text-sky-300">
-                                          <Icon className="size-3" />
-                                          {t(
-                                            lang,
-                                            SCENARIO_META[p.scenario].key,
-                                          )}{" "}
-                                          · {String(p.at.h).padStart(2, "0")}.
-                                          {String(p.at.m).padStart(2, "0")}
-                                        </div>
-                                      </motion.button>
-                                    );
-                                  })}
+                                <motion.div variants={rise}>
+                                  <TravelPicker id="home" />
                                 </motion.div>
+                                {real ? (
+                                  <motion.div variants={rise}>
+                                    <HereCard lang={lang} />
+                                  </motion.div>
+                                ) : (
+                                  <>
+                                    <motion.p
+                                      variants={rise}
+                                      className="flex items-center gap-1 pt-1 text-[11px] font-semibold tracking-wide text-slate-500 uppercase"
+                                    >
+                                      <CloudLightning className="size-3.5" />{" "}
+                                      {lang === "id"
+                                        ? "Demo cuaca"
+                                        : "Weather demos"}
+                                    </motion.p>
+                                    <motion.div
+                                      variants={rise}
+                                      className="-mx-4 flex snap-x gap-2 overflow-x-auto px-4 pb-1"
+                                    >
+                                      {HOME_DEMOS.map((p) => {
+                                        const Icon =
+                                          SCENARIO_META[p.scenario].icon;
+                                        return (
+                                          <motion.button
+                                            key={p.id}
+                                            type="button"
+                                            whileTap={{ scale: 0.96 }}
+                                            onClick={() => set(presetState(p))}
+                                            className="w-44 shrink-0 snap-start rounded-2xl border border-slate-200 p-2.5 text-left dark:border-slate-700"
+                                          >
+                                            <div className="flex items-center gap-1.5 text-xs leading-tight font-semibold">
+                                              <span className="text-base">
+                                                {p.emoji}
+                                              </span>
+                                              {p.name[lang]}
+                                            </div>
+                                            <div className="mt-0.5 truncate text-[11px] text-slate-500">
+                                              {p.from.name} → {p.to.name}
+                                            </div>
+                                            <div className="mt-1 line-clamp-3 text-[10.5px] leading-snug text-slate-500">
+                                              {p.check[lang]}
+                                            </div>
+                                            <div className="mt-1.5 flex items-center gap-1 text-[10px] text-sky-700 tabular-nums dark:text-sky-300">
+                                              <Icon className="size-3" />
+                                              {t(
+                                                lang,
+                                                SCENARIO_META[p.scenario].key,
+                                              )}{" "}
+                                              ·{" "}
+                                              {String(p.at.h).padStart(2, "0")}.
+                                              {String(p.at.m).padStart(2, "0")}
+                                            </div>
+                                          </motion.button>
+                                        );
+                                      })}
+                                    </motion.div>
+                                  </>
+                                )}
                                 <motion.p
                                   variants={rise}
                                   className="flex items-center gap-1 pt-1 text-[11px] font-semibold tracking-wide text-slate-500 uppercase"

@@ -48,29 +48,38 @@ export async function POST(req: NextRequest) {
     const rows = (body.rows as Partial<LogRow>[]).slice(0, 100).filter(valid);
     if (!rows.length) return NextResponse.json({ saved: 0 });
     const r3 = (x: number) => Math.round(x * 1000) / 1000;
-    const { count } = await db.planLog.createMany({
-      data: rows.map((r) => ({
-        deviceId: r.deviceId,
-        depart: new Date(r.depart),
-        beta: r.beta,
-        moto: String(r.moto ?? "ojek").slice(0, 8),
-        vot: num(r.vot) ? Number(r.vot) : 0,
-        maxOjek: num(r.maxOjek) ? Number(r.maxOjek) : 0,
-        scenario: String(r.scenario ?? "live").slice(0, 24),
-        originLat: r3(r.originLat),
-        originLng: r3(r.originLng),
-        destLat: r3(r.destLat),
-        destLng: r3(r.destLng),
-        rainSource: String(r.rainSource ?? "").slice(0, 120),
-        rainIssuedAt: r.rainIssuedAt ? new Date(r.rainIssuedAt) : null,
-        networkVersion: String(r.networkVersion ?? "").slice(0, 16),
-        offline: !!r.offline,
-        shift: !!r.shift,
-        fastest: r.fastest ?? undefined,
-        weatherAware: r.weatherAware ?? undefined,
-      })),
-    });
-    return NextResponse.json({ saved: count }, { status: 201 });
+    // the database only keeps research rows: when it is down the app keeps
+    // working and the device holds the rows until it is back
+    const saved = await db.planLog
+      .createMany({
+        data: rows.map((r) => ({
+          deviceId: r.deviceId,
+          depart: new Date(r.depart),
+          beta: r.beta,
+          moto: String(r.moto ?? "ojek").slice(0, 8),
+          vot: num(r.vot) ? Number(r.vot) : 0,
+          maxOjek: num(r.maxOjek) ? Number(r.maxOjek) : 0,
+          scenario: String(r.scenario ?? "live").slice(0, 24),
+          originLat: r3(r.originLat),
+          originLng: r3(r.originLng),
+          destLat: r3(r.destLat),
+          destLng: r3(r.destLng),
+          rainSource: String(r.rainSource ?? "").slice(0, 120),
+          rainIssuedAt: r.rainIssuedAt ? new Date(r.rainIssuedAt) : null,
+          networkVersion: String(r.networkVersion ?? "").slice(0, 16),
+          offline: !!r.offline,
+          shift: !!r.shift,
+          fastest: r.fastest ?? undefined,
+          weatherAware: r.weatherAware ?? undefined,
+        })),
+      })
+      .catch((e: unknown) => {
+        console.warn("[history] database unavailable:", e);
+        return null;
+      });
+    if (!saved)
+      return NextResponse.json({ error: "database offline" }, { status: 503 });
+    return NextResponse.json({ saved: saved.count }, { status: 201 });
   }
 
   // legacy single entry (data-testing dashboard)

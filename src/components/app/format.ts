@@ -75,6 +75,7 @@ export function summaryModes(
   it: Itinerary,
 ): { label: string; color: string }[] {
   if (it.type === "moto") return [{ label: "Ojek", color: "#f97316" }];
+  if (it.type === "car") return [{ label: "🚗", color: "#475569" }];
   // rides in order, including a first-mile ojek to the halte
   const rides = it.legs.filter(
     (g) => (g.kind === "ride" && g.route) || g.kind === "moto",

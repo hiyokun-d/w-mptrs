@@ -1,11 +1,14 @@
 import "server-only";
 import type { RainGrid } from "@/lib/core/rainfield";
 import { JAKARTA_STATIONS } from "@/lib/weather/bmkg";
+import { getWarnings, inRing, type Warning } from "@/lib/weather/bmkg-warnings";
 
 // Forecast rain grid over Jabodetabek for the router.
 //   primary   Open-Meteo 15-minute precipitation (no key)
 //   fallback  BMKG kecamatan forecasts, inverse-distance weighted
-// Cached in memory for 10 minutes per server instance.
+//   overlay   BMKG early warnings: inside a warning polygon, while it is
+//             valid, the rate is at least what the warning says
+// The base grid is cached for 10 minutes per server instance, warnings 5.
 
 export const BBOX = { lat0: -6.7, lat1: -5.95, lng0: 106.4, lng1: 107.2 };
 const STEP = 0.06; // ≈ 6.7 km
@@ -16,6 +19,14 @@ let cache: { grid: RainGrid; at: number } | null = null;
 let inflight: Promise<RainGrid> | null = null;
 
 export async function getRainGrid(): Promise<RainGrid> {
+  const [grid, warnings] = await Promise.all([
+    baseGrid(),
+    getWarnings().catch(() => [] as Warning[]),
+  ]);
+  return warnings.length ? withWarnings(grid, warnings) : grid;
+}
+
+async function baseGrid(): Promise<RainGrid> {
   if (cache && Date.now() - cache.at < TTL_MS) return cache.grid;
   if (inflight) return inflight;
   inflight = (async () => {
@@ -31,6 +42,56 @@ export async function getRainGrid(): Promise<RainGrid> {
     }
   })();
   return inflight;
+}
+
+/** raise the grid to each warning's rate inside its polygons, while valid */
+function withWarnings(grid: RainGrid, warnings: Warning[]): RainGrid {
+  const { nLat, nLng } = grid;
+  const values = grid.values.slice();
+  let hit = 0;
+  for (const w of warnings) {
+    // grid points inside the polygons, plus the point nearest each polygon,
+    // so a single-kecamatan warning smaller than a grid cell still counts
+    const cells = new Set<number>();
+    for (const ring of w.polygons) {
+      let cLat = 0;
+      let cLng = 0;
+      for (const [a, b] of ring) {
+        cLat += a / ring.length;
+        cLng += b / ring.length;
+      }
+      const i = Math.round((cLat - grid.lat0) / grid.dLat);
+      const j = Math.round((cLng - grid.lng0) / grid.dLng);
+      if (i >= 0 && i < nLat && j >= 0 && j < nLng) cells.add(i * nLng + j);
+      for (let i2 = 0; i2 < nLat; i2++)
+        for (let j2 = 0; j2 < nLng; j2++)
+          if (
+            inRing(ring, grid.lat0 + i2 * grid.dLat, grid.lng0 + j2 * grid.dLng)
+          )
+            cells.add(i2 * nLng + j2);
+    }
+    if (!cells.size) continue;
+    for (let k = 0; k < grid.nt; k++) {
+      const t = grid.t0 + k * grid.dt;
+      if (t < w.effective - grid.dt / 2 || t > w.expires) continue;
+      // full strength for the first half, easing off towards expiry
+      const left = (w.expires - t) / (w.expires - w.effective || 1);
+      const rate = w.mmh * Math.min(1, 0.4 + left);
+      for (const c of cells) {
+        const idx = k * nLat * nLng + c;
+        if (values[idx] < rate) {
+          values[idx] = rate;
+          hit++;
+        }
+      }
+    }
+  }
+  if (!hit) return grid;
+  return {
+    ...grid,
+    values,
+    source: `${grid.source} + BMKG early warnings (${warnings.length})`,
+  };
 }
 
 function axes() {

@@ -1,6 +1,7 @@
 "use client";
 
 import { create } from "zustand";
+import type { TransitMode } from "@/lib/core/network";
 import type { Itinerary, Point } from "@/lib/core/router";
 import type { RainReport, Scenario } from "@/lib/core/scenarios";
 import type { Lang } from "@/lib/i18n";
@@ -8,7 +9,13 @@ import { setPref } from "@/lib/local/db";
 import type { PlanResponse } from "@/lib/local/planner";
 
 export type Field = "from" | "to";
-export type Choice = "fastest" | "weatherAware" | "transit";
+/** "alt2" = the third of the plan's other transit combinations */
+export type Choice =
+  | "fastest"
+  | "weatherAware"
+  | "transit"
+  | "moto"
+  | `alt${number}`;
 
 /**
  * The itinerary behind a choice. "transit" is the public-transport option,
@@ -17,7 +24,9 @@ export type Choice = "fastest" | "weatherAware" | "transit";
 export function chosen(r: PlanResponse | null, c: Choice): Itinerary | null {
   if (!r) return null;
   if (c === "transit") return r.options.transitB ?? r.options.transit0;
-  return r[c];
+  if (c === "moto") return r.options.moto;
+  if (c.startsWith("alt")) return r.alternatives?.[+c.slice(3)]?.it ?? null;
+  return r[c as "fastest" | "weatherAware"];
 }
 
 /** Show a separate public-transport card only when no headline route uses it. */
@@ -33,13 +42,30 @@ export function transitCard(r: PlanResponse): Itinerary | null {
 }
 export type Sheet = "home" | "search" | "results" | "trip" | "settings" | "how";
 
+/** "real": a live map that follows you; "sim": demo storms and fast-forward */
+export type Mode = "real" | "sim";
+
 export interface Prefs {
   lang: Lang;
+  mode: Mode;
   beta: number;
-  moto: "ojek" | "own" | "none";
+  moto: "ojek" | "own" | "car" | "none";
+  /** transit modes to use; empty = our recommendation (all of them) */
+  modes: TransitMode[];
   scenario: Scenario;
   rainLayer: boolean;
   radarLayer: boolean;
+  /** map layers: a globe when zoomed out, 3D buildings, place labels,
+   *  BMKG warning areas */
+  globe: boolean;
+  buildings: boolean;
+  poi: boolean;
+  warnLayer: boolean;
+  clouds: boolean;
+  /** forecast rain summarised on Uber's H3 hexagonal grid */
+  hexes: boolean;
+  /** live traffic tiles (TomTom, only with NEXT_PUBLIC_TOMTOM_KEY) */
+  traffic: boolean;
   /** Rp one minute of your time is worth; 0 = ignore price */
   vot: number;
   /** max ojek fare to recommend; 0 = no cap */
@@ -76,15 +102,26 @@ interface State extends Prefs {
   swap: () => void;
   /** clear the destination and the plan: back to the main menu */
   resetTrip: () => void;
+  /** switch real ↔ simulation; real always plans on the live forecast */
+  setMode: (m: Mode) => void;
 }
 
 export const useApp = create<State>()((set, get) => ({
   lang: "id",
+  mode: "real",
   beta: 1,
   moto: "ojek",
+  modes: [],
   scenario: "live",
   rainLayer: true,
   radarLayer: false,
+  globe: true,
+  buildings: true,
+  poi: true,
+  warnLayer: true,
+  clouds: true,
+  hexes: false,
+  traffic: false,
   vot: 500,
   maxOjek: 0,
   from: null,
@@ -119,6 +156,23 @@ export const useApp = create<State>()((set, get) => ({
       collapsed: false,
       error: null,
     }),
+  setMode: (m) => {
+    const st = get();
+    if (st.mode === m) return;
+    // a running trip carries on: the presenter can fast-forward it in
+    // simulation and drop back to GPS without ending it
+    const p: Partial<State> = { mode: m };
+    if (st.trip) p.trip = { ...st.trip, speed: m === "sim" ? 30 : 1 };
+    else if (m === "real" && st.scenario !== "live") {
+      p.scenario = "live";
+      p.result = null;
+      // presets set a test time; the real map starts from now
+      p.depart = null;
+    }
+    set(p);
+    void setPref("mode", m);
+    if (p.scenario) void setPref("scenario", p.scenario);
+  },
   swap: () => {
     const { from, to } = get();
     set({ from: to, to: from, result: null });

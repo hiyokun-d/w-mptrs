@@ -53,7 +53,7 @@ function Seg<T extends string>({
 }
 
 export function SettingsView() {
-  const { lang, moto, scenario, setPrefs, from, to, vot, maxOjek } = useApp();
+  const { lang, scenario, setPrefs, from, to, vot, maxOjek, mode } = useApp();
   const [perm, setPerm] = useState<NotificationPermission | "unsupported">(
     "default",
   );
@@ -116,17 +116,6 @@ export function SettingsView() {
           onChange={(v) => setPrefs({ lang: v })}
         />
       </Row>
-      <Row title={t(lang, "motoOption")}>
-        <Seg
-          value={moto}
-          options={[
-            ["ojek", t(lang, "ojek")],
-            ["own", t(lang, "ownMoto")],
-            ["none", t(lang, "noMoto")],
-          ]}
-          onChange={(v) => setPrefs({ moto: v })}
-        />
-      </Row>
       <Row title={t(lang, "price")}>
         <p className="text-xs text-slate-500">{t(lang, "timeValue")}</p>
         <Seg
@@ -152,18 +141,20 @@ export function SettingsView() {
         />
         <p className="text-xs text-slate-500">{t(lang, "priceNote")}</p>
       </Row>
-      <Row title={t(lang, "demo")}>
-        <Seg
-          value={scenario}
-          options={SCENARIOS.map((s) => [s, t(lang, SCENARIO_META[s].key)])}
-          onChange={(v) => setPrefs({ scenario: v })}
-        />
-        <p className="text-xs text-slate-500">
-          {lang === "id"
-            ? "Badai buatan ditambahkan di atas prakiraan sebenarnya, untuk demo."
-            : "A synthetic storm is added on top of the real forecast, for demos."}
-        </p>
-      </Row>
+      {mode === "sim" && (
+        <Row title={t(lang, "demo")}>
+          <Seg
+            value={scenario}
+            options={SCENARIOS.map((s) => [s, t(lang, SCENARIO_META[s].key)])}
+            onChange={(v) => setPrefs({ scenario: v })}
+          />
+          <p className="text-xs text-slate-500">
+            {lang === "id"
+              ? "Badai buatan ditambahkan di atas prakiraan sebenarnya, untuk demo."
+              : "A synthetic storm is added on top of the real forecast, for demos."}
+          </p>
+        </Row>
+      )}
       <Row title={t(lang, "notifications")}>
         {perm === "granted" ? (
           <p className="flex items-center gap-2 text-sm text-emerald-700">
@@ -264,6 +255,12 @@ export function SettingsView() {
               {lang === "id" ? "Hujan" : "Rain"}
             </span>{" "}
             — Open-Meteo 15-minute forecast, BMKG fallback; radar RainViewer
+          </li>
+          <li>
+            <span className="font-medium">BMKG</span> —{" "}
+            {lang === "id"
+              ? "prakiraan cuaca kecamatan, peringatan dini cuaca (CAP, masuk ke perhitungan rute), info gempa dirasakan"
+              : "kecamatan forecasts, early weather warnings (CAP, fed into routing), felt-earthquake info"}
           </li>
           <li>
             <span className="font-medium">

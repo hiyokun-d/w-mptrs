@@ -1,7 +1,21 @@
 "use client";
 
 import "maplibre-gl/dist/maplibre-gl.css";
-import { LocateFixed, Minus, Navigation2, Plus, X } from "lucide-react";
+import {
+  cellToBoundary,
+  cellToLatLng,
+  latLngToCell,
+  polygonToCells,
+} from "h3-js";
+import {
+  Compass,
+  Crosshair,
+  Minus,
+  Navigation2,
+  Plus,
+  Route,
+  X,
+} from "lucide-react";
 import {
   type GeoJSONSource,
   type Map as GLMap,
@@ -24,9 +38,13 @@ import { Fleet, type FleetVehicle } from "@/lib/core/fleet";
 import { RainField, type RainGrid } from "@/lib/core/rainfield";
 import type { Itinerary, Leg } from "@/lib/core/router";
 import { localNetwork } from "@/lib/local/planner";
+import { enableCompass, useSensors } from "@/lib/sensors/location";
 import { chosen, useApp } from "@/lib/store/app";
+import { useLive } from "@/lib/store/live";
+import type { CloudGrid } from "@/lib/weather/clouds";
 import { clock } from "../format";
 import { rainRGBA } from "../rain-colors";
+import { CloudPainter } from "./clouds";
 import {
   EMPTY,
   type FC,
@@ -41,6 +59,8 @@ import {
   travelBearing,
 } from "./layers";
 import { Card, Leader, Leaders } from "./leaders";
+import { LayersButton, MapHud } from "./MapLayers";
+import { showSatClouds } from "./sat-clouds";
 import { useGL } from "./store";
 
 setWorkerUrl("/maplibre/maplibre-gl-worker.mjs");
@@ -69,6 +89,75 @@ function el(html: string): HTMLElement {
 const diamond = (fill: string, ring: string, size = 14) =>
   `<div style="width:${size}px;height:${size}px;transform:rotate(45deg);background:${fill};border:3px solid ${ring};box-shadow:3px 3px 0 ${THEME.blue}"></div>`;
 const meHtml = `<div style="position:relative;width:20px;height:20px"><div class="w-ping" style="position:absolute;inset:-8px;border-radius:50%;background:rgba(51,214,255,.35)"></div><div style="position:absolute;inset:0;border-radius:50%;background:${THEME.cyan};border:3px solid #fff;box-shadow:2px 2px 0 ${THEME.blue}"></div></div>`;
+
+/** a chevron at the top of a square, so rotating it puts it ahead of the dot */
+function arrowImage(): ImageData | null {
+  const S = 64;
+  const c = document.createElement("canvas");
+  c.width = S;
+  c.height = S;
+  const ctx = c.getContext("2d");
+  if (!ctx) return null;
+  ctx.fillStyle = "#000";
+  ctx.beginPath();
+  ctx.moveTo(S / 2, 1);
+  ctx.lineTo(S / 2 + 11, 15);
+  ctx.lineTo(S / 2, 11);
+  ctx.lineTo(S / 2 - 11, 15);
+  ctx.closePath();
+  ctx.fill();
+  return ctx.getImageData(0, 0, S, S);
+}
+
+// space around the globe, and the air over it
+const SKY = {
+  "sky-color": "#0b1a6b",
+  "horizon-color": "#9fc4ff",
+  "fog-color": "#dde7ff",
+  "sky-horizon-blend": 0.6,
+  "horizon-fog-blend": 0.7,
+  "fog-ground-blend": 0.9,
+  "atmosphere-blend": ["interpolate", ["linear"], ["zoom"], 0, 1, 5, 1, 8, 0],
+} as const;
+
+// the first visit this session opens on the globe and flies down to Jakarta
+const INTRO_KEY = "w-intro";
+const introOK = () => {
+  try {
+    return (
+      !sessionStorage.getItem(INTRO_KEY) &&
+      !matchMedia("(prefers-reduced-motion: reduce)").matches &&
+      !new URLSearchParams(location.search).has("from")
+    );
+  } catch {
+    return false;
+  }
+};
+
+// you, live: the dot sits flat on the map and a cone shows where you face
+const liveHtml = `<div style="position:relative;width:20px;height:20px"><div data-cone style="position:absolute;left:50%;bottom:50%;width:70px;height:62px;margin-left:-35px;clip-path:polygon(50% 100%,8% 0,92% 0);background:linear-gradient(to top,rgba(51,214,255,.75),rgba(51,214,255,0));opacity:0;transition:opacity .3s"></div>${meHtml}</div>`;
+
+/** a circle of `m` metres as a polygon */
+function circleFC(lat: number, lng: number, m: number): FC {
+  const n = 48;
+  const dLat = m / 110_570;
+  const dLng = m / (111_320 * Math.cos((lat * Math.PI) / 180));
+  const ring: [number, number][] = [];
+  for (let i = 0; i <= n; i++) {
+    const a = (i / n) * 2 * Math.PI;
+    ring.push([lng + dLng * Math.cos(a), lat + dLat * Math.sin(a)]);
+  }
+  return {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: {},
+        geometry: { type: "Polygon", coordinates: [ring] },
+      },
+    ],
+  };
+}
 
 function routeFC(it: Itinerary | null, f = 1): FC {
   if (!it) return EMPTY;
@@ -162,6 +251,7 @@ function vehicleFC(
           // 1, 2, 3: the order they reach your stop
           n,
           f: v.id === follow ? 1 : 0,
+          b: Math.round(v.bearing),
         },
         geometry: { type: "Point" as const, coordinates: [v.lng, v.lat] },
       };
@@ -192,6 +282,14 @@ export default function MapGL({
   tripPos: number | null;
 }) {
   const box = useRef<HTMLDivElement>(null);
+  const [boxH, setBoxH] = useState(800);
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setBoxH(el.clientHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const mapRef = useRef<GLMap | null>(null);
   const [ready, setReady] = useState(false);
   const {
@@ -207,7 +305,28 @@ export default function MapGL({
     collapsed,
     sheetPx,
     reports,
+    mode,
+    globe,
+    buildings,
+    poi,
+    warnLayer,
+    clouds,
+    hexes,
+    traffic,
   } = useApp();
+  const real = mode === "real";
+  const fix = useSensors((s) => s.fix);
+  // the compass changes ~10× a second: it is read through a ref and applied
+  // imperatively, so the map component doesn't re-render on every turn
+  const headingRef = useRef<number | null>(useSensors.getState().heading);
+  const compassState = useSensors((s) => s.compass);
+  const warnings = useLive((s) => s.warnings);
+  // "my location": off · follow (north up) · compass (the map turns with you)
+  const [locate, setLocate] = useState<"off" | "follow" | "compass">("off");
+  const locateRef = useRef(locate);
+  useEffect(() => {
+    locateRef.current = locate;
+  }, [locate]);
   const { fleet, fleetMode, follow, stage, set: setGL } = useGL();
 
   const field = useMemo(
@@ -222,6 +341,10 @@ export default function MapGL({
 
   // the callouts: info boxes tied to the route by leader lines
   const leaders = useMemo(() => new Leaders(), []);
+  const boardEl = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    leaders.avoid = [() => boardEl.current];
+  }, [leaders]);
   useEffect(() => {
     leaders.safe = {
       top: 150,
@@ -235,11 +358,13 @@ export default function MapGL({
   // ── map ────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!box.current) return;
+    const intro = introOK();
     const map = new MapLibre({
       container: box.current,
       style: STYLE,
-      center: JAKARTA,
-      zoom: 12,
+      center: intro ? [114, -3] : JAKARTA,
+      zoom: intro ? 1.7 : 12,
+      minZoom: 1,
       maxPitch: 75,
       attributionControl: { compact: true },
       canvasContextAttributes: { antialias: true },
@@ -250,8 +375,18 @@ export default function MapGL({
     if (process.env.NODE_ENV === "development")
       (window as unknown as { __map: GLMap }).__map = map;
     map.on("error", (e) => console.warn("[map]", e.error?.message ?? e));
+    // wheel and trackpad: a little quicker and smoother than the default
+    map.scrollZoom.setWheelZoomRate(1 / 320);
+    map.scrollZoom.setZoomRate(1 / 80);
     map.on("load", () => {
+      const st0 = useApp.getState();
+      if (st0.globe) map.setProjection({ type: "globe" });
+      // biome-ignore lint/suspicious/noExplicitAny: style-spec expression typing
+      map.setSky(SKY as any);
       themeBase(map);
+      const arrow = arrowImage();
+      if (arrow && !map.hasImage("w-arrow"))
+        map.addImage("w-arrow", arrow, { sdf: true, pixelRatio: 2 });
       const before = firstSymbol(map);
       map.addSource("w-rain", {
         type: "image",
@@ -340,6 +475,35 @@ export default function MapGL({
         },
       });
       layer(map, {
+        id: "w-fleet-dir",
+        type: "symbol",
+        source: "w-fleet",
+        minzoom: 12.5,
+        layout: {
+          "icon-image": "w-arrow",
+          "icon-rotate": ["get", "b"],
+          "icon-rotation-alignment": "map",
+          "icon-pitch-alignment": "map",
+          "icon-allow-overlap": true,
+          "icon-ignore-placement": true,
+          "icon-size": ["interpolate", ["linear"], ["zoom"], 12.5, 0.55, 16, 1],
+        },
+        paint: {
+          "icon-color": ["get", "c"],
+          "icon-halo-color": "#ffffff",
+          "icon-halo-width": 1.5,
+          "icon-opacity": [
+            "interpolate",
+            ["linear"],
+            ["zoom"],
+            12.5,
+            0,
+            13.2,
+            1,
+          ],
+        },
+      });
+      layer(map, {
         id: "w-fleet",
         type: "circle",
         source: "w-fleet",
@@ -422,6 +586,23 @@ export default function MapGL({
       leaders.attach(map);
       setReady(true);
       useGL.getState().set({ map });
+      if (intro) {
+        try {
+          sessionStorage.setItem(INTRO_KEY, "1");
+        } catch {}
+        // a beat on the globe, then down through the clouds to the city
+        setTimeout(() => {
+          if (useApp.getState().from || useGL.getState().stage) return;
+          map.flyTo({
+            center: JAKARTA,
+            zoom: 12,
+            pitch: 0,
+            duration: 4200,
+            curve: 1.7,
+            essential: true,
+          });
+        }, 700);
+      }
     });
     map.on("dragstart", () => {
       moved.current = true;
@@ -439,10 +620,12 @@ export default function MapGL({
       });
       useApp.getState().set({ pickOnMap: null, sheet: "home" });
     });
-    // the compass needle follows the map, without re-rendering React
+    // the compass needle follows the map, without re-rendering React; the
+    // button itself only appears or goes when the map turns away from north
     map.on("rotate", () => {
-      if (needle.current)
-        needle.current.style.transform = `rotate(${-map.getBearing()}deg)`;
+      const b = map.getBearing();
+      if (needle.current) needle.current.style.transform = `rotate(${-b}deg)`;
+      setRotated(Math.abs(b) > 1);
     });
     return () => {
       leaders.detach();
@@ -523,6 +706,258 @@ export default function MapGL({
     };
   }, [ready, radarLayer]);
 
+  // ── clouds: real cover per deck, drawn as drifting procedural cloud ───────
+  const [cloudGrid, setCloudGrid] = useState<CloudGrid | null>(null);
+  useEffect(() => {
+    if (!clouds) return;
+    let alive = true;
+    const pull = () =>
+      fetch("/api/clouds")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((g) => alive && g && !g.error && setCloudGrid(g))
+        .catch(() => {});
+    void pull();
+    const id = setInterval(pull, 30 * 60_000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [clouds]);
+  // the whole planet's clouds from satellites, for the globe view
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    showSatClouds(map, clouds, firstSymbol(map));
+  }, [ready, clouds]);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    if (!clouds || !cloudGrid) {
+      if (map.getLayer("w-cloud"))
+        map.setLayoutProperty("w-cloud", "visibility", "none");
+      return;
+    }
+    // clouds are soft: a small canvas, stretched by the GPU, is plenty
+    const painter = new CloudPainter(100, 94, {
+      lat0: -6.7,
+      lat1: -5.95,
+      lng0: 106.4,
+      lng1: 107.2,
+    });
+    if (!map.getSource("w-cloud"))
+      map.addSource("w-cloud", {
+        type: "image",
+        url: painter.paint(cloudGrid, 0).toDataURL(),
+        coordinates: RAIN_COORDS,
+      });
+    layer(
+      map,
+      {
+        id: "w-cloud",
+        type: "raster",
+        source: "w-cloud",
+        paint: {
+          "raster-fade-duration": 0,
+          // takes over from the satellite clouds as you come down from the
+          // globe; thin enough to read streets once you zoom in
+          "raster-opacity": [
+            "interpolate",
+            ["linear"],
+            ["zoom"],
+            6,
+            0,
+            7.5,
+            0.95,
+            11,
+            0.75,
+            14,
+            0.25,
+            16,
+            0,
+          ],
+        },
+      },
+      firstSymbol(map),
+    );
+    map.setLayoutProperty("w-cloud", "visibility", "visible");
+    // low battery or reduced motion: one still frame, no animation
+    const still =
+      useSensors.getState().lowPower ||
+      matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (still) return;
+    const t0 = performance.now();
+    let last = 0;
+    let raf = 0;
+    const tick = (ts: number) => {
+      raf = requestAnimationFrame(tick);
+      // 4 frames a second is enough for something drifting this slowly; and
+      // none while you drag, zoom or look at streets (clouds fade out there)
+      if (
+        ts - last < 250 ||
+        document.hidden ||
+        map.isMoving() ||
+        map.getZoom() > 14.5
+      )
+        return;
+      last = ts;
+      const src = map.getSource("w-cloud") as ImageSource | undefined;
+      src?.updateImage({
+        image: painter.paint(cloudGrid, (ts - t0) / 1000),
+        coordinates: RAIN_COORDS,
+      } as unknown as Parameters<ImageSource["updateImage"]>[0]);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [ready, clouds, cloudGrid]);
+
+  // ── live traffic (TomTom flow tiles; free tier, key in the env) ─────────
+  useEffect(() => {
+    const map = mapRef.current;
+    const key = process.env.NEXT_PUBLIC_TOMTOM_KEY;
+    if (!ready || !map || !key) return;
+    if (!traffic) {
+      if (map.getLayer("w-traffic")) map.removeLayer("w-traffic");
+      if (map.getSource("w-traffic")) map.removeSource("w-traffic");
+      return;
+    }
+    if (!map.getSource("w-traffic"))
+      map.addSource("w-traffic", {
+        type: "raster",
+        tiles: [
+          `https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{z}/{x}/{y}.png?key=${key}&tileSize=256`,
+        ],
+        tileSize: 256,
+        // the tiles are the costly part of the free tier: no tiles far out
+        minzoom: 10,
+        attribution: "Traffic © TomTom",
+      });
+    layer(
+      map,
+      {
+        id: "w-traffic",
+        type: "raster",
+        source: "w-traffic",
+        paint: { "raster-opacity": 0.85 },
+      },
+      "w-route-case",
+    );
+  }, [ready, traffic]);
+
+  // ── H3 rain hexes: the forecast per hexagon, finer as you zoom in ────────
+  // H3 resolutions nest (each hex ≈ 7 children), so zooming in swaps a
+  // city-wide res-6 picture (~36 km²) for street-level res-9 (~0.1 km²)
+  // without changing how a value is read: rain at the hex centre, now.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: new reports redraw the hexes they fall in
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    if (!hexes) {
+      for (const id of ["w-hex", "w-hex-line", "w-hex-label"])
+        if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", "none");
+      return;
+    }
+    const draw = () => {
+      const z = map.getZoom();
+      const res = z < 9.5 ? 6 : z < 11.5 ? 7 : z < 13.5 ? 8 : 9;
+      const b = map.getBounds();
+      // the routing box: hexes outside it have no forecast
+      const s0 = Math.max(b.getSouth(), -6.7);
+      const n0 = Math.min(b.getNorth(), -5.95);
+      const w0 = Math.max(b.getWest(), 106.4);
+      const e0 = Math.min(b.getEast(), 107.2);
+      if (s0 >= n0 || w0 >= e0) {
+        geo(map, "w-hex", EMPTY);
+        return;
+      }
+      let cells = polygonToCells(
+        [
+          [s0, w0],
+          [s0, e0],
+          [n0, e0],
+          [n0, w0],
+        ],
+        res,
+      );
+      // never more than a couple of thousand polygons on a phone
+      if (cells.length > 2500) cells = cells.slice(0, 2500);
+      const reportsIn = new Map<string, number>();
+      for (const r of useApp.getState().reports)
+        if (r.mmh > 0) {
+          const c = latLngToCell(r.lat, r.lng, res);
+          reportsIn.set(c, (reportsIn.get(c) ?? 0) + 1);
+        }
+      const features: GeoJSON.Feature[] = [];
+      for (const c of cells) {
+        const [lat, lng] = cellToLatLng(c);
+        const mmh = field.at(lat, lng, rainAt);
+        const rep = reportsIn.get(c) ?? 0;
+        if (mmh < 0.3 && !rep) continue;
+        const [r, g, bl, a] = rainRGBA(Math.max(mmh, rep ? 3 : 0));
+        features.push({
+          type: "Feature",
+          properties: {
+            c: `rgb(${r},${g},${bl})`,
+            o: Math.min(0.75, (a / 255) * 1.6),
+            t: `${mmh.toFixed(1)}${rep ? ` · 🌧${rep}` : ""}`,
+          },
+          geometry: {
+            type: "Polygon",
+            coordinates: [cellToBoundary(c, true)],
+          },
+        });
+      }
+      geo(map, "w-hex", { type: "FeatureCollection", features });
+      const before = firstSymbol(map);
+      layer(
+        map,
+        {
+          id: "w-hex",
+          type: "fill",
+          source: "w-hex",
+          paint: { "fill-color": ["get", "c"], "fill-opacity": ["get", "o"] },
+        },
+        before,
+      );
+      layer(
+        map,
+        {
+          id: "w-hex-line",
+          type: "line",
+          source: "w-hex",
+          paint: {
+            "line-color": "#ffffff",
+            "line-width": 0.8,
+            "line-opacity": 0.6,
+          },
+        },
+        before,
+      );
+      layer(map, {
+        id: "w-hex-label",
+        type: "symbol",
+        source: "w-hex",
+        minzoom: 12.5,
+        layout: {
+          "text-field": ["get", "t"],
+          "text-font": ["Noto Sans Bold"],
+          "text-size": 10,
+        },
+        paint: {
+          "text-color": THEME.ink,
+          "text-halo-color": "#fff",
+          "text-halo-width": 1.4,
+        },
+      });
+      for (const id of ["w-hex", "w-hex-line", "w-hex-label"])
+        map.setLayoutProperty(id, "visibility", "visible");
+    };
+    draw();
+    map.on("moveend", draw);
+    return () => {
+      map.off("moveend", draw);
+    };
+  }, [ready, hexes, field, rainAt, reports]);
+
   // ── routes: a new plan draws itself leg by leg ───────────────────────────
   useEffect(() => {
     const map = mapRef.current;
@@ -557,7 +992,11 @@ export default function MapGL({
   }, [ready, shown, stage]);
 
   // ── markers ─────────────────────────────────────────────────────────────
-  const me = shown && tripPos ? positionAt(shown, tripPos) : null;
+  const planned = shown && tripPos ? positionAt(shown, tripPos) : null;
+  // real mode: the GPS dot; a simulated trip: where the plan puts you
+  const me =
+    real && fix ? { lat: fix.lat, lng: fix.lng } : trip ? planned : null;
+  const liveDot = real && !!fix;
   const markerKey = JSON.stringify([
     from && [from.lat, from.lng],
     to && [to.lat, to.lng],
@@ -614,6 +1053,9 @@ export default function MapGL({
   }, [ready, reports, lang]);
 
   const meMarker = useRef<Marker | null>(null);
+  const meGoal = useRef<[number, number]>([0, 0]);
+  const meAt = useRef<[number, number]>([0, 0]);
+  const meRaf = useRef(0);
   useEffect(() => {
     const map = mapRef.current;
     if (!ready || !map) return;
@@ -622,12 +1064,151 @@ export default function MapGL({
       meMarker.current = null;
       return;
     }
-    if (!meMarker.current)
-      meMarker.current = new Marker({ element: el(meHtml) })
+    const kind = liveDot ? "live" : "plan";
+    if (
+      meMarker.current &&
+      meMarker.current.getElement().dataset.kind !== kind
+    ) {
+      meMarker.current.remove();
+      meMarker.current = null;
+    }
+    if (!meMarker.current) {
+      const e = el(liveDot ? liveHtml : meHtml);
+      e.dataset.kind = kind;
+      meMarker.current = new Marker({
+        element: e,
+        // flat on the ground, turning with the map like a real compass
+        rotationAlignment: liveDot ? "map" : "auto",
+        pitchAlignment: liveDot ? "map" : "auto",
+      })
         .setLngLat([me.lng, me.lat])
         .addTo(map);
-    else meMarker.current.setLngLat([me.lng, me.lat]);
-  }, [ready, me]);
+      meAt.current = [me.lng, me.lat];
+    }
+    meGoal.current = [me.lng, me.lat];
+    // GPS arrives about once a second: glide to each fix instead of jumping
+    if (!meRaf.current) {
+      let last = performance.now();
+      const glide = (ts: number) => {
+        const m = meMarker.current;
+        const [gx, gy] = meGoal.current;
+        const [x, y] = meAt.current;
+        const dt = Math.min(0.1, (ts - last) / 1000);
+        last = ts;
+        const k = 1 - Math.exp(-dt / 0.28);
+        const nx = x + (gx - x) * k;
+        const ny = y + (gy - y) * k;
+        meAt.current = [nx, ny];
+        m?.setLngLat(meAt.current);
+        meRaf.current =
+          m && Math.hypot(gx - nx, gy - ny) > 1e-7
+            ? requestAnimationFrame(glide)
+            : 0;
+      };
+      meRaf.current = requestAnimationFrame(glide);
+    }
+  }, [ready, me, liveDot]);
+  useEffect(() => () => cancelAnimationFrame(meRaf.current), []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `me` recreates the marker the cone lives on
+  useEffect(() => {
+    const apply = (h: number | null) => {
+      headingRef.current = h;
+      const m = meMarker.current;
+      if (m && liveDot) {
+        const cone = m.getElement().querySelector<HTMLElement>("[data-cone]");
+        if (cone) cone.style.opacity = h == null ? "0" : "1";
+        if (h != null) m.setRotation(h);
+      }
+      // the follow camera turns with you without a React render
+      const g = camGoal.current;
+      if (g && h != null && real && (trip || locateRef.current === "compass"))
+        g.bearing = h;
+    };
+    apply(useSensors.getState().heading);
+    return useSensors.subscribe((s, p) => {
+      if (s.heading !== p.heading) apply(s.heading);
+    });
+  }, [liveDot, me, real, trip]);
+
+  // GPS accuracy as a soft circle under the dot
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    const data =
+      real && fix && fix.acc > 6 ? circleFC(fix.lat, fix.lng, fix.acc) : EMPTY;
+    geo(map, "w-acc", data);
+    layer(
+      map,
+      {
+        id: "w-acc",
+        type: "fill",
+        source: "w-acc",
+        paint: {
+          "fill-color": THEME.cyan,
+          "fill-opacity": 0.14,
+          "fill-outline-color": THEME.blue,
+        },
+      },
+      firstSymbol(map),
+    );
+  }, [ready, real, fix]);
+
+  // BMKG early warnings: amber where heavy rain is called, brighter once valid
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    const t = Date.now();
+    const data: FC = {
+      type: "FeatureCollection",
+      features: warnings
+        .filter((w) => w.expires > t)
+        .flatMap((w) =>
+          w.polygons.map((ring) => ({
+            type: "Feature" as const,
+            properties: { on: w.effective <= t ? 1 : 0, mmh: w.mmh },
+            geometry: {
+              type: "Polygon" as const,
+              coordinates: [ring.map(([la, ln]) => [ln, la])],
+            },
+          })),
+        ),
+    };
+    geo(map, "w-warn", data);
+    const before = firstSymbol(map);
+    layer(
+      map,
+      {
+        id: "w-warn",
+        type: "fill",
+        source: "w-warn",
+        paint: {
+          "fill-color": [
+            "case",
+            [">=", ["get", "mmh"], 12],
+            "#f59e0b",
+            "#fbbf24",
+          ],
+          "fill-opacity": ["case", ["==", ["get", "on"], 1], 0.22, 0.1],
+        },
+      },
+      before,
+    );
+    layer(
+      map,
+      {
+        id: "w-warn-line",
+        type: "line",
+        source: "w-warn",
+        paint: {
+          "line-color": "#b45309",
+          "line-width": 1.5,
+          "line-dasharray": [2, 1.5],
+          "line-opacity": 0.7,
+        },
+      },
+      before,
+    );
+  }, [ready, warnings]);
 
   // ── the camera: when to rotate, tilt and zoom ────────────────────────────
   //
@@ -647,6 +1228,10 @@ export default function MapGL({
   useEffect(() => {
     northRef.current = northUp;
   }, [northUp]);
+  const [rotated, setRotated] = useState(false);
+  // you dragged the map away from the camera that follows you (a trip, or
+  // "my location"): the Re-center pill shows until you tap it
+  const [away, setAway] = useState(false);
   // auto-focus: after you pan, the camera comes back to your route on its own
   const [auto, setAuto] = useState(true);
   const autoRef = useRef(auto);
@@ -704,15 +1289,19 @@ export default function MapGL({
             easing: inOut,
             curve: 1.3,
           });
-      } else if (pts.length === 1)
+      } else if (pts.length === 1) {
+        // from the globe it is a long way down; take the time for it
+        const far = map.getZoom() < 8;
         map.flyTo({
           center: pts[0],
           zoom: 14,
           pitch: 0,
           bearing: 0,
-          duration: ms,
-          easing: inOut,
+          duration: far ? 3600 : ms,
+          curve: far ? 1.6 : 1.42,
+          ...(far ? {} : { easing: inOut }),
         });
+      }
     };
   });
   // biome-ignore lint/correctness/useExhaustiveDependencies: reframe on a new plan or when the sheet toggles
@@ -755,7 +1344,8 @@ export default function MapGL({
         if (st.stage || st.follow) return;
         // a trip resumes following; a plan stays where you put it (the
         // focus button frames it again)
-        if (useApp.getState().trip) moved.current = false;
+        if (useApp.getState().trip || locateRef.current !== "off")
+          moved.current = false;
       }, 6000);
     };
     map.on("movestart", start);
@@ -800,6 +1390,17 @@ export default function MapGL({
   } | null>(null);
   const zoomBias = useRef(0);
   useEffect(() => {
+    // not on a trip: "my location" follows the GPS dot
+    if (!trip && real && fix && locate !== "off") {
+      camGoal.current = {
+        lng: fix.lng,
+        lat: fix.lat,
+        zoom: locate === "compass" ? 17 : 16,
+        pitch: locate === "compass" ? 50 : 0,
+        bearing: locate === "compass" ? (headingRef.current ?? 0) : 0,
+      };
+      return;
+    }
     if (!me || !shown || tripPos == null) {
       camGoal.current = null;
       return;
@@ -832,31 +1433,150 @@ export default function MapGL({
       lat: me.lat,
       zoom,
       pitch,
-      bearing: heading.current,
+      // live: the way you face (or travel, once moving) beats the plan's line
+      bearing:
+        real && headingRef.current != null
+          ? headingRef.current
+          : heading.current,
     };
-  }, [me, shown, tripPos, nextEvent]);
+  }, [me, shown, tripPos, nextEvent, trip, real, fix, locate]);
   const tripOn = !!trip;
+  const camOn = tripOn || (real && locate !== "off");
+  const recenter = () => {
+    navigator.vibrate?.(8);
+    moved.current = false;
+    zoomBias.current = 0;
+    setAway(false);
+    setAuto(true);
+    setGL({ follow: null });
+    if (!useApp.getState().trip && real) setLocate("follow");
+  };
+  // a trip starts with you in the frame, the camera following
+  useEffect(() => {
+    void tripOn; // runs when a trip starts or ends
+    moved.current = false;
+    zoomBias.current = 0;
+    setAway(false);
+    if (tripOn) setAuto(true);
+  }, [tripOn]);
+  // navigation framing (like Google Maps): your dot sits in the lower part of
+  // the free map, so most of the screen shows the road ahead
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    const h = map.getContainer().clientHeight;
+    const free = Math.max(0, h - sheetPx);
+    map.easeTo({
+      padding: camOn
+        ? {
+            top: Math.round(free * (tripOn ? 0.38 : 0.1)),
+            bottom: Math.min(sheetPx, h - 120),
+            left: 0,
+            right: 0,
+          }
+        : { top: 0, bottom: 0, left: 0, right: 0 },
+      duration: 600,
+      easing: inOut,
+    });
+  }, [ready, camOn, tripOn, sheetPx]);
   // during a trip the follower owns the zoom: the buttons shift its offset
   const zoomBy = (d: number) => {
     const map = mapRef.current;
     if (!map) return;
     const following =
-      tripOn &&
+      camOn &&
       autoRef.current &&
       !moved.current &&
       !useGL.getState().follow &&
       camGoal.current;
-    if (following)
+    navigator.vibrate?.(6);
+    if (following) {
       zoomBias.current = Math.max(-6, Math.min(3, zoomBias.current + d));
-    else if (d > 0) map.zoomIn({ duration: 320 });
-    else map.zoomOut({ duration: 320 });
+      return;
+    }
+    // quick taps stack up: each one adds to where the zoom is heading
+    // instead of restarting from wherever the last animation had got to
+    const from =
+      zoomTo.current != null && map.isZooming()
+        ? zoomTo.current
+        : map.getZoom();
+    const z = Math.max(1, Math.min(19, Math.round((from + d) * 2) / 2));
+    zoomTo.current = z;
+    map.easeTo({
+      zoom: z,
+      duration: 380,
+      easing: outCubic,
+      // keep your dot in place while following it
+      ...(camOn && camGoal.current
+        ? {
+            around: [camGoal.current.lng, camGoal.current.lat] as [
+              number,
+              number,
+            ],
+          }
+        : {}),
+    });
   };
-  useEffect(() => {
-    if (!tripOn) zoomBias.current = 0;
-  }, [tripOn]);
+  const zoomTo = useRef<number | null>(null);
   useEffect(() => {
     const map = mapRef.current;
-    if (!ready || !map || !tripOn) return;
+    if (!ready || !map) return;
+    const done = () => {
+      zoomTo.current = null;
+    };
+    // rotate close to north and let go: it clicks into north-up
+    const snap = (e: { originalEvent?: unknown }) => {
+      if (!e.originalEvent) return;
+      const b = map.getBearing();
+      if (b !== 0 && Math.abs(b) < 8) {
+        map.easeTo({ bearing: 0, duration: 260, easing: outCubic });
+        navigator.vibrate?.(10);
+      }
+    };
+    map.on("zoomend", done);
+    map.on("rotateend", snap);
+    return () => {
+      map.off("zoomend", done);
+      map.off("rotateend", snap);
+    };
+  }, [ready]);
+  // pinch and wheel zoom around your position while the camera follows you
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    const around = camOn ? { around: "center" as const } : undefined;
+    map.touchZoomRotate.disable();
+    map.touchZoomRotate.enable(around);
+    map.scrollZoom.disable();
+    map.scrollZoom.enable(around);
+  }, [ready, camOn]);
+
+  // ── layers the menu turns on and off ────────────────────────────────────
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    map.setProjection({ type: globe ? "globe" : "mercator" });
+  }, [ready, globe]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the warning layers appear with the first warnings
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    const vis = (id: string, on: boolean) => {
+      if (map.getLayer(id))
+        map.setLayoutProperty(id, "visibility", on ? "visible" : "none");
+    };
+    vis("building-3d", buildings);
+    for (const l of map.getStyle().layers ?? [])
+      if (/^poi/.test(l.id)) vis(l.id, poi);
+    vis("w-warn", warnLayer);
+    vis("w-warn-line", warnLayer);
+  }, [ready, buildings, poi, warnLayer, warnings]);
+  useEffect(() => {
+    if (!camOn) zoomBias.current = 0;
+  }, [camOn]);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map || !camOn) return;
     // your zoom (wheel, pinch, buttons) becomes the offset from the target
     let zooming = false;
     const zs = (e: { originalEvent?: unknown }) => {
@@ -871,6 +1591,15 @@ export default function MapGL({
     };
     map.on("zoomstart", zs);
     map.on("zoomend", ze);
+    // dragging lets go of the follow camera: look ahead at the next turns,
+    // then Re-center brings it back
+    const drag = (e: { originalEvent?: unknown }) => {
+      if (!e.originalEvent) return;
+      moved.current = true;
+      setAway(true);
+      if (!useApp.getState().trip) setLocate("off");
+    };
+    map.on("dragstart", drag);
     let raf = 0;
     let last = performance.now();
     const tick = (ts: number) => {
@@ -915,8 +1644,9 @@ export default function MapGL({
       cancelAnimationFrame(raf);
       map.off("zoomstart", zs);
       map.off("zoomend", ze);
+      map.off("dragstart", drag);
     };
-  }, [ready, tripOn]);
+  }, [ready, camOn]);
 
   // ── vehicles: trunk lines in the city view, your route's lines in focus ──
   const tRef = useRef(0);
@@ -985,7 +1715,9 @@ export default function MapGL({
             ? 2000
             : z < 13.5
               ? 1000
-              : 400;
+              : z < 15
+                ? 500
+                : 300;
       if (ts - last < every || ts < folBusy) return;
       // while you drag, leave the worker alone (unless following)
       if (!fol && map.isMoving() && !useGL.getState().stage) return;
@@ -1063,6 +1795,11 @@ export default function MapGL({
   }, [follow, fleet]);
 
   const id = (en: string, idn: string) => (lang === "id" ? idn : en);
+  // space between the top bar and the sheet for the control stack
+  const room = boxH - Math.max(24, sheetPx + 14) - (trip ? 96 : 168);
+  const coarse =
+    typeof matchMedia !== "undefined" &&
+    matchMedia("(pointer: coarse)").matches;
   const net = fleet?.net;
   const firstRide = shown?.legs.find((g) => g.kind === "ride");
   const rides = shown?.legs.filter((g) => g.kind === "ride") ?? [];
@@ -1071,12 +1808,39 @@ export default function MapGL({
       ? result.alerts.filter((a) => !a.covered).slice(0, 1)
       : [];
   const arriveRain = shown && to ? field.at(to.lat, to.lng, shown.arrive) : 0;
+  // street-zoom details for the callouts
+  const lastWalk = shown?.legs.findLast((g) => g.kind === "walk");
+  const rideMore = (g: Leg | undefined) =>
+    g?.kind === "ride" && g.via?.length
+      ? `${g.stops ?? g.via.length} ${id("stops", "halte")} · ${id("next", "berikut")} ${g.via[0].name}${g.route?.headsign ? ` · → ${g.route.headsign}` : ""}`
+      : undefined;
+  const between = (a: Leg | undefined, b: Leg | undefined) => {
+    if (!shown || !a || !b) return undefined;
+    const mid = shown.legs.slice(
+      shown.legs.indexOf(a) + 1,
+      shown.legs.indexOf(b),
+    );
+    const walk = mid
+      .filter((g) => g.kind === "walk")
+      .reduce((n, g) => n + g.minutes, 0);
+    const wait = mid
+      .filter((g) => g.kind === "wait")
+      .reduce((n, g) => n + g.minutes, 0);
+    return `🚶 ${Math.max(1, Math.round(walk))} ${id("min", "mnt")} · ⏱ ${id("wait", "tunggu")} ~${Math.round(wait)} ${id("min", "mnt")}`;
+  };
   const callouts = ready && !stage && !!shown && !follow;
   const nextRide = board[0];
 
   return (
-    <div className="relative h-full w-full overflow-hidden">
+    <div className="w-space relative h-full w-full overflow-hidden">
       <div ref={box} className="h-full w-full" />
+      {!stage && (
+        <MapHud
+          map={ready ? mapRef.current : null}
+          lang={lang}
+          top={trip ? 64 : 150}
+        />
+      )}
 
       {/* callouts: the route explains itself on the map */}
       <div className="pointer-events-none absolute inset-0 z-[4]">
@@ -1091,6 +1855,11 @@ export default function MapGL({
             <Card
               label={id("destination", "tujuan")}
               sub={`${id("arrive", "tiba")} ~${clock(shown.arrive)}${arriveRain >= 0.5 ? ` · ☂ ${arriveRain.toFixed(1)} mm/h` : ` · ${id("dry", "kering")}`}`}
+              more={
+                lastWalk && lastWalk.minutes >= 1
+                  ? `🚶 ${Math.round(lastWalk.minutes)} ${id("min walk from", "mnt jalan dari")} ${lastWalk.from.name ?? id("the stop", "halte")}`
+                  : undefined
+              }
             >
               {to.name}
             </Card>
@@ -1114,6 +1883,7 @@ export default function MapGL({
                     ? `→ ${firstRide.route.headsign}`
                     : undefined
               }
+              more={rideMore(firstRide)}
             >
               {firstRide.from.name}
             </Card>
@@ -1131,6 +1901,8 @@ export default function MapGL({
             <Card
               tone="dark"
               label={`${id("transfer", "transit")} → ${rides[1].route?.short ?? ""}`}
+              sub={between(rides[0], rides[1])}
+              more={rideMore(rides[1])}
             >
               {rides[1].from.name}
             </Card>
@@ -1185,110 +1957,185 @@ export default function MapGL({
         )}
       </div>
 
-      {/* zoom, compass, focus */}
-      {!stage && (
+      {/* map controls: one quiet card with only what the moment needs.
+          Zoom buttons are for mouse users (phones pinch); the compass shows
+          up only once the map is turned, and taps back to north. */}
+      {!stage && room >= 56 && (
         <div
-          className="absolute right-3 bottom-[max(45%,220px)] z-[5] flex flex-col border-2 border-white text-white"
-          // solid ink with a hard blue shadow: readable on the pale map, the
-          // blue water and the night presentation alike
-          style={{
-            background: THEME.ink,
-            boxShadow: `4px 4px 0 ${THEME.blue}`,
-          }}
+          className="absolute right-3 z-[5] flex flex-col items-end gap-2 transition-[bottom] duration-300 ease-out"
+          style={{ bottom: Math.max(24, sheetPx + 14) }}
         >
-          {(
-            [
-              ["in", Plus, () => zoomBy(1)],
-              ["out", Minus, () => zoomBy(-1)],
-            ] as const
-          ).map(([k, Icon, fn]) => (
-            <motion.button
-              key={k}
-              type="button"
-              whileTap={{ scale: 0.85 }}
-              aria-label={
-                k === "in"
-                  ? id("Zoom in", "Perbesar")
-                  : id("Zoom out", "Perkecil")
-              }
-              onClick={fn}
-              className="flex size-10 items-center justify-center border-b border-white/15 hover:bg-white/10"
-            >
-              <Icon className="size-4.5" />
-            </motion.button>
-          ))}
-          <motion.button
-            type="button"
-            whileTap={{ scale: 0.85 }}
-            aria-pressed={northUp}
-            aria-label={id(
-              "North up / let the map turn",
-              "Utara di atas / biarkan peta berputar",
+          <AnimatePresence>
+            {(rotated || (trip && !northUp)) && room >= 150 && (
+              <motion.button
+                key="compass"
+                type="button"
+                initial={{ opacity: 0, scale: 0.6 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.6 }}
+                transition={{ type: "spring", stiffness: 500, damping: 28 }}
+                whileTap={{ scale: 0.85 }}
+                aria-pressed={northUp}
+                aria-label={id(
+                  "North up / let the map turn",
+                  "Utara di atas / biarkan peta berputar",
+                )}
+                onClick={() => {
+                  const map = mapRef.current;
+                  navigator.vibrate?.(8);
+                  // on a trip the camera turns with you: this pins north
+                  if (trip) setNorthUp((n) => !n);
+                  map?.easeTo({
+                    bearing: 0,
+                    pitch: trip ? map.getPitch() : 0,
+                    duration: 500,
+                    easing: inOut,
+                  });
+                }}
+                className="flex size-11 items-center justify-center rounded-full bg-white/90 text-slate-800 shadow-[0_6px_20px_rgba(15,23,42,.18)] ring-1 ring-black/5 backdrop-blur-md sm:size-10"
+              >
+                <span ref={needle} className="relative block transition-none">
+                  <Navigation2 className="size-4.5 fill-rose-500 text-rose-500" />
+                  <span className="-translate-x-1/2 absolute -top-2.5 left-1/2 text-[8px] font-black text-slate-500">
+                    N
+                  </span>
+                </span>
+              </motion.button>
             )}
-            title={
-              northUp
-                ? id(
-                    "North up · tap to let the map turn",
-                    "Utara di atas · ketuk agar peta berputar",
-                  )
-                : id(
-                    "Map turns with the route · tap for north up",
-                    "Peta mengikuti rute · ketuk untuk utara di atas",
-                  )
-            }
-            onClick={() => {
-              const map = mapRef.current;
-              const n = !northUp;
-              setNorthUp(n);
-              if (n && map)
-                map.easeTo({
-                  bearing: 0,
-                  pitch: 0,
-                  duration: 600,
-                  easing: inOut,
-                });
-            }}
-            className={`flex size-10 items-center justify-center border-b border-white/15 hover:bg-white/10 ${northUp ? "text-[#ffd400]" : "text-[#33d6ff]"}`}
-          >
-            <span ref={needle} className="block transition-none">
-              <Navigation2 className="size-4.5" />
-            </span>
-          </motion.button>
-          <motion.button
-            type="button"
-            whileTap={{ scale: 0.85 }}
-            aria-pressed={auto}
-            aria-label={id(
-              "Focus on the route (auto-focus)",
-              "Fokus ke rute (fokus otomatis)",
+          </AnimatePresence>
+          <div className="flex flex-col divide-y divide-slate-200/80 overflow-visible rounded-2xl bg-white/90 text-slate-800 shadow-[0_6px_20px_rgba(15,23,42,.18)] ring-1 ring-black/5 backdrop-blur-md [&>*:first-child>button]:rounded-t-2xl [&>*:last-child]:rounded-b-2xl">
+            <LayersButton lang={lang} />
+            {real && (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.85 }}
+                aria-pressed={locate !== "off"}
+                aria-label={id(
+                  "My location · tap again to turn with the compass",
+                  "Lokasiku · ketuk lagi agar peta ikut kompas",
+                )}
+                title={
+                  locate === "compass"
+                    ? id("Following your heading", "Mengikuti arahmu")
+                    : locate === "follow"
+                      ? id(
+                          "Following you · tap for compass",
+                          "Mengikutimu · ketuk untuk kompas",
+                        )
+                      : id("Show my location", "Tampilkan lokasiku")
+                }
+                disabled={!fix}
+                onClick={async () => {
+                  const next =
+                    locate === "off"
+                      ? "follow"
+                      : locate === "follow"
+                        ? "compass"
+                        : "off";
+                  // iOS asks for the compass inside the tap
+                  if (next === "compass" && compassState === "needs-permission")
+                    await enableCompass();
+                  moved.current = false;
+                  setGL({ follow: null });
+                  setLocate(next);
+                  const map = mapRef.current;
+                  if (next === "off" && map)
+                    map.easeTo({
+                      bearing: 0,
+                      pitch: 0,
+                      duration: 500,
+                      easing: inOut,
+                    });
+                  else if (next === "follow" && map && fix)
+                    map.flyTo({
+                      center: [fix.lng, fix.lat],
+                      zoom: Math.max(map.getZoom(), 15.5),
+                      bearing: 0,
+                      pitch: 0,
+                      duration: 800,
+                      easing: inOut,
+                    });
+                }}
+                className={`flex size-11 items-center justify-center sm:size-10 hover:bg-slate-100 disabled:opacity-40 ${locate !== "off" ? "text-blue-600" : ""}`}
+              >
+                {locate === "compass" ? (
+                  <Compass className="size-4.5" />
+                ) : (
+                  <Crosshair
+                    className={`size-4.5 ${locate === "follow" ? "fill-blue-600/25" : ""}`}
+                  />
+                )}
+              </motion.button>
             )}
-            title={
-              auto
-                ? id("Auto-focus on", "Fokus otomatis aktif")
-                : id("Auto-focus off", "Fokus otomatis mati")
-            }
-            onClick={() => {
-              setGL({ follow: null });
-              // tap: frame the route now; tap again while framed: auto-focus off/on
-              if (moved.current || !auto) {
-                setAuto(true);
-                moved.current = false;
-                if (!trip) frameRef.current();
-              } else setAuto(false);
-            }}
-            className={`flex size-10 items-center justify-center hover:bg-white/10 ${auto ? "text-[#33d6ff]" : "text-white/40"}`}
-          >
-            <motion.span animate={{ rotate: auto ? 0 : 45 }}>
-              <LocateFixed className="size-4.5" />
-            </motion.span>
-          </motion.button>
+            {shown && !trip && (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.85 }}
+                aria-label={id("Show the whole route", "Lihat seluruh rute")}
+                onClick={() => {
+                  setGL({ follow: null });
+                  setAuto(true);
+                  moved.current = false;
+                  frameRef.current();
+                }}
+                className="flex size-11 items-center justify-center hover:bg-slate-100 sm:size-10"
+              >
+                <Route className="size-4.5" />
+              </motion.button>
+            )}
+          </div>
+          {!coarse && room >= 150 && (
+            <div className="flex flex-col divide-y divide-slate-200/80 overflow-hidden rounded-2xl bg-white/90 text-slate-800 shadow-[0_6px_20px_rgba(15,23,42,.18)] ring-1 ring-black/5 backdrop-blur-md">
+              {(
+                [
+                  ["in", Plus, () => zoomBy(1)],
+                  ["out", Minus, () => zoomBy(-1)],
+                ] as const
+              ).map(([k, Icon, fn]) => (
+                <motion.button
+                  key={k}
+                  type="button"
+                  whileTap={{ scale: 0.85 }}
+                  aria-label={
+                    k === "in"
+                      ? id("Zoom in", "Perbesar")
+                      : id("Zoom out", "Perkecil")
+                  }
+                  onClick={fn}
+                  className="flex size-11 items-center justify-center hover:bg-slate-100 sm:size-10"
+                >
+                  <Icon className="size-4.5" />
+                </motion.button>
+              ))}
+            </div>
+          )}
         </div>
       )}
+      {/* you dragged away to look ahead: one tap puts you back in the middle */}
+      <AnimatePresence>
+        {!stage && away && (
+          <motion.button
+            type="button"
+            initial={{ opacity: 0, y: 12, scale: 0.9 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 12, scale: 0.9 }}
+            transition={{ type: "spring", stiffness: 480, damping: 30 }}
+            whileTap={{ scale: 0.92 }}
+            onClick={recenter}
+            className="absolute left-3 z-[5] flex items-center gap-2 rounded-full bg-white/95 px-4 py-2.5 text-sm font-semibold text-blue-600 shadow-[0_6px_20px_rgba(15,23,42,.2)] ring-1 ring-black/5 backdrop-blur-md"
+            style={{ bottom: Math.max(24, sheetPx + 14) }}
+          >
+            <Navigation2 className="size-4 fill-blue-600" />
+            {id("Re-center", "Pusatkan")}
+          </motion.button>
+        )}
+      </AnimatePresence>
       {/* who reaches your stop first, and who comes after */}
       <AnimatePresence>
         {!stage && net && board.length > 0 && firstRide && (
           <motion.div
             key="board"
+            ref={boardEl}
             initial={{
               opacity: 0,
               x: 40,

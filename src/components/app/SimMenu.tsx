@@ -244,7 +244,7 @@ export function SimMenu() {
           if (!open) set({ collapsed: true });
           setOpen((o) => !o);
         }}
-        className={`relative flex h-12 items-center gap-2 rounded-full px-4 text-sm font-semibold shadow-lg ${demo ? "bg-amber-400 text-slate-950" : "bg-white text-slate-900 dark:bg-slate-900 dark:text-white"}`}
+        className={`relative flex h-12 shrink-0 items-center gap-2 rounded-full px-3.5 text-sm font-semibold shadow-lg min-[420px]:px-4 ${demo ? "bg-amber-400 text-slate-950" : "bg-white text-slate-900 dark:bg-slate-900 dark:text-white"}`}
       >
         {demo && (
           <span className="absolute -top-0.5 -right-0.5 size-3 animate-ping rounded-full bg-amber-500" />
@@ -264,7 +264,7 @@ export function SimMenu() {
             )}
           </motion.span>
         </AnimatePresence>
-        <span>
+        <span className="hidden min-[420px]:inline">
           {demo ? t(lang, SCENARIO_META[scenario].key) : t(lang, "sim")}
         </span>
       </motion.button>

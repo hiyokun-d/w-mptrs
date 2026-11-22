@@ -51,6 +51,7 @@ export function LeaveLater() {
             depart: at,
             beta,
             moto,
+            modes: useApp.getState().modes,
             scenario,
             vot,
             maxOjek,

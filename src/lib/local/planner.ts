@@ -1,7 +1,11 @@
 "use client";
 
 import type { Alert } from "@/lib/core/alerts";
-import { Network, type NetworkFile } from "@/lib/core/network";
+import {
+  Network,
+  type NetworkFile,
+  type TransitMode,
+} from "@/lib/core/network";
 import { type PlanResult, plan } from "@/lib/core/plan";
 import { RainField, type RainGrid, type StormCell } from "@/lib/core/rainfield";
 import {
@@ -16,6 +20,7 @@ import {
   type Scenario,
   scenarioCells,
 } from "@/lib/core/scenarios";
+import { markCloud } from "@/lib/store/cloud";
 import { db, deviceId } from "./db";
 
 export interface PlanResponse extends PlanResult {
@@ -31,7 +36,9 @@ export interface PlanInput {
   to: Point;
   depart?: number;
   beta: number;
-  moto: "ojek" | "own" | "none";
+  moto: "ojek" | "own" | "car" | "none";
+  /** transit modes to ride; empty = all */
+  modes?: TransitMode[];
   scenario: Scenario;
   /** rupiah per perceived minute (0 = ignore price), ojek budget (0 = none) */
   vot?: number;
@@ -168,6 +175,7 @@ async function planLocally(
     {
       beta: input.beta,
       moto: input.moto,
+      modes: input.modes,
       vot: input.vot,
       maxOjek: input.maxOjek,
     },
@@ -257,11 +265,66 @@ export async function flushLog(): Promise<void> {
       body: JSON.stringify({ rows: rows.map((r) => r.payload) }),
     });
     if (res.ok) await db.logQueue.bulkDelete(rows.map((r) => r.id as number));
+    markCloud(res.ok, await db.logQueue.count());
   } catch {
     // retry later
+    markCloud(false, await db.logQueue.count().catch(() => undefined));
   } finally {
     flushing = false;
   }
 }
 
 export type { Alert, Itinerary };
+
+/**
+ * Walks, motorcycle and car legs the planner could only draw as a straight
+ * line (the road server was busy, or the plan was made offline) get real
+ * geometry afterwards: nobody walks through walls or flies. Resolves true
+ * when any leg was redrawn.
+ */
+export async function repairRoads(r: PlanResponse): Promise<boolean> {
+  const legs = new Set<Itinerary["legs"][number]>();
+  for (const it of [
+    r.fastest,
+    r.weatherAware,
+    r.options.transit0,
+    r.options.transitB,
+    r.options.moto,
+    r.options.ojekTransit,
+    ...(r.alternatives ?? []).map((a) => a.it),
+  ])
+    for (const g of it?.legs ?? []) {
+      const road =
+        g.kind === "moto" || g.kind === "walk" || g.route?.mode === "car";
+      const km = Math.hypot(
+        (g.to.lat - g.from.lat) * 110.6,
+        (g.to.lng - g.from.lng) * 111.3,
+      );
+      // a short hop across a station concourse is fine as a line
+      if (road && g.path.length <= 2 && km > (g.kind === "walk" ? 0.08 : 0.3))
+        legs.add(g);
+    }
+  if (!legs.size) return false;
+  let fixed = false;
+  const queue = [...legs];
+  const worker = async () => {
+    for (let g = queue.shift(); g; g = queue.shift()) {
+      try {
+        const res = await fetch(
+          `/api/road?profile=${g.kind === "walk" ? "foot" : "car"}&from=${g.from.lat},${g.from.lng}&to=${g.to.lat},${g.to.lng}`,
+          { signal: AbortSignal.timeout(20_000) },
+        );
+        if (!res.ok) continue;
+        const w = (await res.json()) as { path: [number, number][] };
+        if (w.path?.length >= 2) {
+          g.path = [[g.from.lat, g.from.lng], ...w.path, [g.to.lat, g.to.lng]];
+          fixed = true;
+        }
+      } catch {
+        // offline: the straight line stays until the next plan
+      }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  return fixed;
+}

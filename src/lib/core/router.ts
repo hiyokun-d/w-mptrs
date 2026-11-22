@@ -13,13 +13,22 @@ import {
   legDose,
   type WaitPlace,
 } from "./dp";
-import { motoFactor, ojekPickupMin, rideFactor, wib } from "./eta";
+import {
+  motoFactor,
+  ojekPickupMin,
+  rainSlowdown,
+  rideFactor,
+  trafficFactor,
+  wib,
+} from "./eta";
 import { MinHeap } from "./heap";
 import {
   haversine,
   type Network,
   type Pattern,
   type RouteInfo,
+  streetWalkSeconds,
+  type TransitMode,
   walkSeconds,
 } from "./network";
 import { decodePolyline, type LatLng } from "./polyline";
@@ -46,10 +55,9 @@ export interface Leg {
   dose: number;
   cost: number;
   path: LatLng[];
-  route?: Pick<
-    RouteInfo,
-    "short" | "long" | "color" | "mode" | "cat" | "mixed"
-  > & {
+  route?: Pick<RouteInfo, "short" | "long" | "color" | "cat" | "mixed"> & {
+    /** a private car drives as a "ride" leg: sheltered, w = 1, E = 0 */
+    mode: TransitMode | "car";
     headsign: string;
   };
   /**
@@ -68,6 +76,9 @@ export interface Leg {
     alight: number;
   };
   stops?: number;
+  /** ride leg: every stop after boarding, up to and including the alight
+   *  stop, with the (estimated) time the vehicle gets there */
+  via?: { name: string; t: number }[];
   /** every time without a live feed is an estimate */
   estimated?: boolean;
   /** wait leg: "every ~N min" or "dep HH:MM" */
@@ -75,7 +86,7 @@ export interface Leg {
 }
 
 export interface Itinerary {
-  type: "transit" | "walk" | "moto";
+  type: "transit" | "walk" | "moto" | "car";
   legs: Leg[];
   depart: number;
   arrive: number;
@@ -92,8 +103,18 @@ export interface Itinerary {
 export interface PlanOptions extends Partial<DPParams> {
   /** max walk to/from a stop, metres */
   accessM?: number;
-  /** include the motorcycle option; "own" skips the ojek pickup */
-  moto?: "ojek" | "own" | "none";
+  /**
+   * Real walking metres (street network) from the origin to stops and from
+   * stops to the destination, by stop index. A stop missing from a map that
+   * exists is unreachable on foot (across a river, behind a rail line).
+   * Without a map, straight lines are used.
+   */
+  walkM?: { from?: Map<number, number>; to?: Map<number, number> };
+  /** the private option: an ojek, your own motorcycle ("own" skips the
+   *  pickup), your car, or none */
+  moto?: "ojek" | "own" | "car" | "none";
+  /** transit modes you will ride; empty or missing = all of them */
+  modes?: TransitMode[];
   /** road route for the motorcycle (OSRM), if available */
   motoRoad?: { path: LatLng[]; seconds: number; meters: number };
   /**
@@ -188,6 +209,7 @@ export class Router {
     const P = net.file.patterns;
     const R = net.file.routes;
     const accessM = opt.accessM ?? 1200;
+    const allowed = opt.modes?.length ? new Set(opt.modes) : null;
     const DEST = net.n;
     const labels: (Label | undefined)[] = new Array(net.n + 1);
     const done = new Uint8Array(net.n + 1);
@@ -242,10 +264,14 @@ export class Router {
     };
 
     // origin → nearby stops, and straight to the destination if close
-    for (const { stop, meters } of net
-      .near(from.lat, from.lng, accessM)
-      .slice(0, 40)) {
-      const sec = walkSeconds(meters);
+    const realFrom = opt.walkM?.from;
+    for (const near of net.near(from.lat, from.lng, accessM).slice(0, 40)) {
+      const { stop } = near;
+      // the street network's distance, when we have it; a straight line
+      // through a river or a rail yard isn't a walk
+      const meters = realFrom ? realFrom.get(stop) : near.meters;
+      if (meters === undefined || meters > accessM * 1.5) continue;
+      const sec = realFrom ? streetWalkSeconds(meters) : walkSeconds(meters);
       relax(stop, {
         ...blank,
         cost: walkCost(
@@ -278,10 +304,15 @@ export class Router {
       });
     }
     const egress = new Map<number, number>();
+    const realTo = opt.walkM?.to;
     for (const { stop, meters } of net
       .near(to.lat, to.lng, accessM)
-      .slice(0, 40))
-      egress.set(stop, meters);
+      .slice(0, 40)) {
+      const m = realTo ? realTo.get(stop) : meters;
+      // stored as walking seconds
+      if (m !== undefined && m <= accessM * 1.5)
+        egress.set(stop, realTo ? streetWalkSeconds(m) : walkSeconds(m));
+    }
 
     // aggregated boarding options from one stop (common lines)
     type Opt = {
@@ -312,7 +343,7 @@ export class Router {
 
       const eg = egress.get(s);
       if (eg !== undefined) {
-        const sec = walkSeconds(eg);
+        const sec = eg;
         relax(DEST, {
           ...blank,
           cost:
@@ -372,6 +403,7 @@ export class Router {
         const pat = P[pattern];
         if (!(pat.days & (1 << day))) continue;
         const route = R[pat.route];
+        if (allowed && !allowed.has(route.mode)) continue;
         const passFirst = sod - pat.offsets[pos]; // when this vehicle left the first stop
         let waitSec = -1;
         let headway = 0;
@@ -555,6 +587,15 @@ export class Router {
                 headsign: pat.headsign,
               },
               stops: l.alight - l.board,
+              via: pat.stops.slice(l.board + 1, l.alight + 1).map((st, k) => ({
+                name: S.name[st],
+                t: Math.round(
+                  t +
+                    (pat.offsets[l.board + 1 + k] - pat.offsets[l.board]) *
+                      1000 *
+                      scale,
+                ),
+              })),
               estimated: true,
               trip: {
                 headwaySec: headwayAt(pat, t - pat.offsets[l.board] * 1000),
@@ -636,6 +677,54 @@ export class Router {
     return pathRain(this.rain, path, t0, t1);
   }
 
+  /**
+   * Door to door by car: the OSRM drive with the full rush-hour factor (a car
+   * can't filter through queues like a motorcycle) and the rain slowdown,
+   * then a short walk from where you park. In the DP model a car has E = 0,
+   * so that walk is the only rain the car option feels.
+   */
+  car(
+    from: Point,
+    to: Point,
+    depart: number,
+    opt: PlanOptions = {},
+  ): Itinerary {
+    const p: DPParams = {
+      beta: opt.beta ?? DP_DEFAULTS.beta,
+      r0: opt.r0 ?? DP_DEFAULTS.r0,
+      k: opt.k ?? DP_DEFAULTS.k,
+    };
+    const crow = haversine(from.lat, from.lng, to.lat, to.lng);
+    const road = opt.motoRoad ?? {
+      path: [
+        [from.lat, from.lng],
+        [to.lat, to.lng],
+      ] as LatLng[],
+      meters: crow * 1.4,
+      seconds: (crow * 1.4) / (25 / 3.6),
+    };
+    const r = this.rain.at(from.lat, from.lng, depart);
+    const sec = road.seconds * trafficFactor(depart) * (1 + rainSlowdown(r));
+    const drive = this.leg("ride", from, to, depart, sec, p, road.path, {
+      route: {
+        short: "Mobil",
+        long: "Mobil pribadi",
+        color: "#475569",
+        mode: "car",
+        cat: "Car",
+        mixed: 1,
+        headsign: to.name ?? "",
+      },
+      estimated: true,
+    });
+    // parking to the door: ~150 m
+    const walk = this.leg("walk", to, to, drive.t1, 120, p, [[to.lat, to.lng]]);
+    const it = summarise([drive, walk], this.net, "car", p);
+    // fuel (~Rp1.000/km) and parking
+    it.fare = Math.round((5_000 + road.meters) / 1000) * 1000;
+    return it;
+  }
+
   /** door-to-door motorcycle (own or ojek), split into ~1 km legs for rain */
   moto(
     from: Point,
@@ -643,6 +732,7 @@ export class Router {
     depart: number,
     opt: PlanOptions = {},
   ): Itinerary {
+    if (opt.moto === "car") return this.car(from, to, depart, opt);
     const p: DPParams = {
       beta: opt.beta ?? DP_DEFAULTS.beta,
       r0: opt.r0 ?? DP_DEFAULTS.r0,
@@ -739,23 +829,37 @@ export class Router {
     depart: number,
     opt: PlanOptions = {},
   ): Itinerary | null {
-    if (opt.moto === "none") return null;
+    // park-and-ride isn't modelled: a car goes door to door
+    if (opt.moto === "none" || opt.moto === "car") return null;
     const p: DPParams = {
       beta: opt.beta ?? DP_DEFAULTS.beta,
       r0: opt.r0 ?? DP_DEFAULTS.r0,
       k: opt.k ?? DP_DEFAULTS.k,
     };
     const S = this.net.file.stops;
-    // BRT halte and rail stations: roofed, frequent, worth riding to
-    const trunk = (i: number) => S.kind[i] !== 1;
+    const allowed = opt.modes?.length ? new Set(opt.modes) : null;
+    const F = this.net.file;
+    // BRT halte and rail stations: roofed, frequent, worth riding to — and
+    // served by a line you're willing to ride (TJ only: a KRL station next
+    // door doesn't count)
+    const trunk = (i: number) =>
+      S.kind[i] !== 1 &&
+      (!allowed ||
+        this.net.at[i].some(({ pattern }) =>
+          allowed.has(F.routes[F.patterns[pattern].route].mode),
+        ));
     const close = this.net
       .near(from.lat, from.lng, OJEK_FIRST_MILE.walkM)
       .some((x) => trunk(x.stop));
     if (close) return null;
     // the nearest few trunk stops, one per halte complex
     const seen = new Set<number>();
+    // a long trip earns a longer first ride: Bogor → Jakarta on TJ only
+    // means an ojek to the nearest TJ halte, which can be 10+ km away
+    const trip = haversine(from.lat, from.lng, to.lat, to.lng);
+    const reach = Math.min(20_000, Math.max(OJEK_FIRST_MILE.maxM, trip * 0.35));
     const cands = this.net
-      .near(from.lat, from.lng, OJEK_FIRST_MILE.maxM)
+      .near(from.lat, from.lng, reach)
       .filter((x) => trunk(x.stop))
       .sort((a, b) => a.meters - b.meters)
       .filter((x) => {

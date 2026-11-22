@@ -88,6 +88,27 @@ export function planAlerts(
 }
 
 /** traveller's position at time t, interpolated along the leg paths */
+// cumulative metres along a path, cached per path array
+const CUM = new WeakMap<readonly (readonly number[])[], number[]>();
+export function pathCum(path: readonly (readonly number[])[]): number[] {
+  let c = CUM.get(path);
+  if (c) return c;
+  c = [0];
+  for (let i = 1; i < path.length; i++) {
+    const [aLat, aLng] = path[i - 1];
+    const [bLat, bLng] = path[i];
+    c.push(
+      c[i - 1] +
+        Math.hypot(
+          (bLng - aLng) * Math.cos((aLat * Math.PI) / 180) * 111_320,
+          (bLat - aLat) * 110_570,
+        ),
+    );
+  }
+  CUM.set(path, c);
+  return c;
+}
+
 export function positionAt(it: Itinerary, t: number): Point {
   for (const g of it.legs) {
     if (t <= g.t1 && g.t1 > g.t0) {
@@ -98,9 +119,14 @@ export function positionAt(it: Itinerary, t: number): Point {
           lat: g.from.lat + f * (g.to.lat - g.from.lat),
           lng: g.from.lng + f * (g.to.lng - g.from.lng),
         };
-      const k = f * (path.length - 1);
-      const i = Math.min(path.length - 2, Math.floor(k));
-      const w = k - i;
+      // by distance along the path, so a road with uneven vertex spacing
+      // is travelled at an even pace instead of jumping across long gaps
+      const cum = pathCum(path);
+      const goal = f * cum[cum.length - 1];
+      let i = 0;
+      while (i < path.length - 2 && cum[i + 1] < goal) i++;
+      const seg = cum[i + 1] - cum[i];
+      const w = seg > 0 ? (goal - cum[i]) / seg : 0;
       return {
         lat: path[i][0] + (path[i + 1][0] - path[i][0]) * w,
         lng: path[i][1] + (path[i + 1][1] - path[i][1]) * w,

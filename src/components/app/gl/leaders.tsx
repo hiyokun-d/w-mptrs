@@ -18,6 +18,9 @@ interface Entry {
   dot: HTMLDivElement;
   /** a tether: the box is a fixed element (a panel row), not moved */
   fixed?: () => HTMLElement | null;
+  /** box size, kept by a ResizeObserver: no layout reads per frame */
+  w?: number;
+  h?: number;
 }
 
 export class Leaders {
@@ -25,26 +28,68 @@ export class Leaders {
   private map: GLMap | null = null;
   /** screen margins the boxes stay out of (top bar, sheet, controls) */
   safe = { top: 8, bottom: 8, left: 8, right: 8 };
-  private onRender = () => this.place();
+  /** panels over the map (the arrivals board) that boxes step around */
+  avoid: (() => HTMLElement | null)[] = [];
+  // "render" fires every frame while anything on the map moves (vehicles,
+  // the follow camera); the boxes only move when the camera does
+  private onRender = () => {
+    const m = this.map;
+    if (!m) return;
+    const c = m.getCenter();
+    const key = `${c.lng},${c.lat},${m.getZoom()},${m.getBearing()},${m.getPitch()}`;
+    // tethers follow list rows that scroll on their own: always placed
+    let tether = false;
+    for (const e of this.items) if (e.fixed) tether = true;
+    if (key === this.lastKey && !this.dirty && !tether) return;
+    this.lastKey = key;
+    this.dirty = false;
+    this.place();
+  };
+  private onResize = () => {
+    this.dirty = true;
+    this.onRender();
+  };
+  private lastKey = "";
+  private dirty = true;
+  private sizes =
+    typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver((rs) => {
+          for (const r of rs)
+            for (const e of this.items)
+              if (e.box === r.target) {
+                e.w = (r.target as HTMLElement).offsetWidth;
+                e.h = (r.target as HTMLElement).offsetHeight;
+              }
+          this.dirty = true;
+          this.place();
+        })
+      : null;
 
   attach(map: GLMap) {
     if (this.map === map) return;
     this.detach();
     this.map = map;
     map.on("render", this.onRender);
-    map.on("resize", this.onRender);
+    map.on("resize", this.onResize);
   }
   detach() {
     this.map?.off("render", this.onRender);
-    this.map?.off("resize", this.onRender);
+    this.map?.off("resize", this.onResize);
     this.map = null;
   }
   add(e: Entry) {
     this.items.add(e);
+    this.sizes?.observe(e.box);
+    this.dirty = true;
     this.place();
   }
   remove(e: Entry) {
     this.items.delete(e);
+    this.sizes?.unobserve(e.box);
+  }
+  /** an entry's anchor or offsets changed */
+  touch() {
+    this.dirty = true;
   }
 
   place() {
@@ -53,8 +98,25 @@ export class Leaders {
     const W = map.getContainer().clientWidth;
     const H = map.getContainer().clientHeight;
     const s = this.safe;
+    // how much a box says depends on how close you are: a label from far
+    // out, the summary at city zoom, the details at street zoom
+    const z = map.getZoom();
+    const detail = z < 11 ? "far" : z < 14 ? "mid" : "near";
+    // tilted: a box for a place further away is drawn a little smaller
+    const tilt = map.getPitch() > 20;
     // boxes already placed this pass: later ones step out of their way
     const taken: { l: number; t: number; w: number; h: number }[] = [];
+    const origin = map.getContainer().getBoundingClientRect();
+    for (const get of this.avoid) {
+      const r = get()?.getBoundingClientRect();
+      if (r?.width)
+        taken.push({
+          l: r.left - origin.left,
+          t: r.top - origin.top,
+          w: r.width,
+          h: r.height,
+        });
+    }
     for (const e of this.items) {
       const p = map.project(e.at);
       const gone = p.x < -30 || p.x > W + 30 || p.y < -30 || p.y > H + 30;
@@ -81,8 +143,8 @@ export class Leaders {
         e.dot.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
         continue;
       }
-      const w = e.box.offsetWidth;
-      const h = e.box.offsetHeight;
+      const w = e.w ?? e.box.offsetWidth;
+      const h = e.h ?? e.box.offsetHeight;
       // prefer the asked side; flip when the box would leave the screen
       let side = e.dx >= 0 ? 1 : -1;
       if (side > 0 && p.x + e.dx + w > W - s.right && p.x - e.dx - w > s.left)
@@ -123,7 +185,10 @@ export class Leaders {
         "d",
         `M${p.x.toFixed(1)} ${p.y.toFixed(1)}L${ex.toFixed(1)} ${by.toFixed(1)}L${bx.toFixed(1)} ${by.toFixed(1)}`,
       );
-      e.box.style.transform = `translate(${left.toFixed(1)}px, ${top.toFixed(1)}px)`;
+      const k = tilt ? Math.min(1, Math.max(0.78, 0.78 + 0.32 * (p.y / H))) : 1;
+      e.box.style.transformOrigin = side > 0 ? "0 50%" : "100% 50%";
+      e.box.style.transform = `translate(${left.toFixed(1)}px, ${top.toFixed(1)}px) scale(${k.toFixed(3)})`;
+      if (e.box.dataset.z !== detail) e.box.dataset.z = detail;
       e.dot.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
     }
   }
@@ -176,6 +241,8 @@ export function Leader({
   useLayoutEffect(() => {
     const e = entry.current;
     if (!e) return;
+    if (e.at[0] !== at[0] || e.at[1] !== at[1] || e.dx !== dx || e.dy !== dy)
+      scope.touch();
     e.at = at;
     e.dx = dx;
     e.dy = dy;
@@ -184,7 +251,7 @@ export function Leader({
   return (
     <>
       <svg
-        className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+        className="pointer-events-none absolute inset-0 z-[1] h-full w-full overflow-visible"
         aria-hidden
       >
         <title>Leader line</title>
@@ -226,7 +293,8 @@ export function Leader({
       </div>
       <div
         ref={box}
-        className="pointer-events-none absolute top-0 left-0"
+        data-z="mid"
+        className="group/lead pointer-events-none absolute top-0 left-0 z-[2]"
         style={{ visibility: "hidden" }}
       >
         <AnimatePresence>
@@ -276,11 +344,14 @@ export function Card({
   label,
   children,
   sub,
+  more,
   tone = "light",
 }: {
   label?: ReactNode;
   children: ReactNode;
   sub?: ReactNode;
+  /** details for street zoom (hidden further out) */
+  more?: ReactNode;
   tone?: "light" | "dark" | "gold";
 }) {
   const skin =
@@ -302,9 +373,16 @@ export function Card({
         <div className="text-sm leading-tight font-black">{children}</div>
         {sub && (
           <div
-            className={`mt-0.5 text-[11px] leading-snug font-semibold ${tone === "dark" ? "text-slate-300" : "text-[#050b2e]/70"}`}
+            className={`mt-0.5 text-[11px] leading-snug font-semibold group-data-[z=far]/lead:hidden ${tone === "dark" ? "text-slate-300" : "text-[#050b2e]/70"}`}
           >
             {sub}
+          </div>
+        )}
+        {more && (
+          <div
+            className={`mt-1 hidden border-t pt-1 text-[11px] leading-snug font-medium group-data-[z=near]/lead:block ${tone === "dark" ? "border-white/15 text-slate-300" : "border-[#050b2e]/10 text-[#050b2e]/70"}`}
+          >
+            {more}
           </div>
         )}
       </div>
@@ -349,13 +427,14 @@ export function Tether({
   useLayoutEffect(() => {
     const e = entry.current;
     if (!e) return;
+    if (e.at[0] !== at[0] || e.at[1] !== at[1]) scope.touch();
     e.at = at;
     e.fixed = to;
   });
   return (
     <>
       <svg
-        className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+        className="pointer-events-none absolute inset-0 z-[1] h-full w-full overflow-visible"
         aria-hidden
       >
         <title>Leader line</title>

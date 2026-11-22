@@ -304,3 +304,15 @@
     transform: skewX(var(--sl-k, -12deg));
   }
 }
+
+/* behind the globe: deep blue space with a few stars */
+.w-space {
+  background:
+    radial-gradient(1px 1px at 12% 18%, #fff9 50%, transparent 51%),
+    radial-gradient(1px 1px at 72% 12%, #fff8 50%, transparent 51%),
+    radial-gradient(1.5px 1.5px at 38% 74%, #fff7 50%, transparent 51%),
+    radial-gradient(1px 1px at 86% 64%, #fff9 50%, transparent 51%),
+    radial-gradient(1px 1px at 22% 52%, #fff6 50%, transparent 51%),
+    radial-gradient(1.5px 1.5px at 58% 36%, #fff8 50%, transparent 51%),
+    radial-gradient(ellipse at 50% 40%, #13227a 0%, #050b2e 70%);
+}
