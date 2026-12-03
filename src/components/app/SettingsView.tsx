@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { SCENARIOS } from "@/lib/core/scenarios";
 import { t } from "@/lib/i18n";
 import { db } from "@/lib/local/db";
+import { useLite } from "@/lib/perf";
 import { useApp } from "@/lib/store/app";
 import { supabaseBrowser, syncPlaces } from "@/lib/supabase/browser";
 import { SCENARIO_META } from "./scenario-meta";
@@ -53,7 +54,22 @@ function Seg<T extends string>({
 }
 
 export function SettingsView() {
-  const { lang, scenario, setPrefs, from, to, vot, maxOjek, mode } = useApp();
+  const {
+    lang,
+    scenario,
+    setPrefs,
+    from,
+    to,
+    vot,
+    maxOjek,
+    mode,
+    access,
+    crowd,
+    stepFree,
+    lite,
+  } = useApp();
+  const id = lang === "id";
+  const liteOn = useLite();
   const [perm, setPerm] = useState<NotificationPermission | "unsupported">(
     "default",
   );
@@ -140,6 +156,58 @@ export function SettingsView() {
           onChange={(v) => setPrefs({ maxOjek: Number(v) })}
         />
         <p className="text-xs text-slate-500">{t(lang, "priceNote")}</p>
+      </Row>
+      <Row title={id ? "Perhitungan rute" : "Route calculation"}>
+        <Seg
+          value={access ? "on" : "off"}
+          options={[
+            ["on", id ? "Hitung JPO & gate" : "Count footbridges & gates"],
+            ["off", id ? "Abaikan" : "Ignore"],
+          ]}
+          onChange={(v) => setPrefs({ access: v === "on" })}
+        />
+        <p className="text-xs text-slate-500">
+          {id
+            ? "Waktu naik-turun JPO (±1½ mnt), menunggu lampu penyeberangan, dan gate stasiun. JPO tanpa atap dihitung kehujanan."
+            : "Time up and down footbridges (~1½ min), waiting at crossings, and station gates. Open-air footbridges count as rain exposure."}
+        </p>
+        <Seg
+          value={crowd ? "on" : "off"}
+          options={[
+            ["on", id ? "Hitung kepadatan jam sibuk" : "Count peak crowding"],
+            ["off", id ? "Abaikan" : "Ignore"],
+          ]}
+          onChange={(v) => setPrefs({ crowd: v === "on" })}
+        />
+        <Seg
+          value={stepFree ? "on" : "off"}
+          options={[
+            ["off", id ? "Tangga tidak masalah" : "Stairs are fine"],
+            ["on", id ? "Butuh tanpa tangga ♿" : "Need step-free ♿"],
+          ]}
+          onChange={(v) => setPrefs({ stepFree: v === "on" })}
+        />
+        <p className="text-xs text-slate-500">
+          {id
+            ? "Parameter tambahan aplikasi, di luar model DP yang dievaluasi di paper. Data fasilitas: OpenStreetMap."
+            : "App parameters on top of the DP model evaluated in the paper. Facility data: OpenStreetMap."}
+        </p>
+      </Row>
+      <Row title={id ? "Performa" : "Performance"}>
+        <Seg
+          value={lite}
+          options={[
+            ["auto", id ? "Otomatis" : "Automatic"],
+            ["on", id ? "Ringan (HP lama)" : "Light (old phones)"],
+            ["off", id ? "Penuh" : "Full"],
+          ]}
+          onChange={(v) => setPrefs({ lite: v })}
+        />
+        <p className="text-xs text-slate-500">
+          {id
+            ? `Mode ringan: tanpa awan bergerak, gedung 3D, globe, dan animasi; peta 1× dan kendaraan lebih sedikit. ${liteOn ? "Sedang aktif." : "Sedang tidak aktif."}`
+            : `Light mode: no moving clouds, 3D buildings, globe or animations; a 1× map and fewer vehicles. ${liteOn ? "On now." : "Off now."}`}
+        </p>
       </Row>
       {mode === "sim" && (
         <Row title={t(lang, "demo")}>

@@ -29,15 +29,19 @@ import {
   refreshCaches,
   repairRoads,
 } from "@/lib/local/planner";
+import { probeFrames, useLite } from "@/lib/perf";
 import { startSensors, useSensors } from "@/lib/sensors/location";
 import { type Field, type Prefs, useApp } from "@/lib/store/app";
 import { useLiveData } from "@/lib/store/live";
 import { useNotes } from "@/lib/store/notify";
+import { AroundCard } from "./AroundCard";
+import { LiveFavicon, LiveMark } from "./brand/LiveMark";
 import { clock } from "./format";
 import { useGL, webglOK } from "./gl/store";
 import { HowItWorks } from "./HowItWorks";
 import { HereCard, ModeSwitch } from "./LiveBits";
 import { LoadingPipeline } from "./LoadingPipeline";
+import { LocationAsk } from "./LocationAsk";
 import { rise, Signature, sheetSwap, spring, stagger } from "./motion";
 import { PlaceSearch } from "./PlaceSearch";
 import { Results } from "./Results";
@@ -50,6 +54,7 @@ import { Inbox, Toasts } from "./Toasts";
 import { TravelPicker } from "./TravelPicker";
 import { TripView } from "./TripView";
 import { predictionNote } from "./tripNotes";
+import { WalkAnim } from "./WalkAnim";
 
 // both maps touch `window`, so they only render in the browser. MapLibre
 // (3D, every vehicle) is the main map; Leaflet is the fallback without WebGL.
@@ -140,8 +145,10 @@ export function AppShell() {
     maxOjek,
     mode,
     modes,
+    askedLocation,
   } = app;
   const real = mode === "real";
+  const lite = useLite();
   const [grid, setGrid] = useState<RainGrid | null>(null);
   const gridRef = useRef<RainGrid | null>(null);
   const [glOn, setGlOn] = useState<boolean | null>(null);
@@ -154,6 +161,16 @@ export function AppShell() {
   const [now, setNow] = useState(() => Date.now());
   const [tripPos, setTripPos] = useState<number | null>(null);
   const [ready, setReady] = useState(false);
+  useEffect(() => {
+    if (!ready) return;
+    probeFrames();
+    // the first-paint splash (layout.tsx) fades as soon as prefs are in
+    const sp = document.getElementById("w-splash");
+    if (sp) {
+      sp.classList.add("w-gone");
+      setTimeout(() => sp.remove(), 300);
+    }
+  }, [ready]);
   const dragCtl = useDragControls();
   const dragged = useRef(false);
   const collapsed = useApp((s) => s.collapsed);
@@ -193,6 +210,11 @@ export function AppShell() {
         "traffic",
         "vot",
         "maxOjek",
+        "access",
+        "crowd",
+        "stepFree",
+        "lite",
+        "askedLocation",
       ];
       const defaults: Prefs = {
         lang: defaultLang(),
@@ -212,6 +234,11 @@ export function AppShell() {
         traffic: false,
         vot: 500,
         maxOjek: 0,
+        access: true,
+        crowd: true,
+        stepFree: false,
+        lite: "auto",
+        askedLocation: false,
       };
       const loaded = Object.fromEntries(
         await Promise.all(
@@ -242,8 +269,9 @@ export function AppShell() {
 
   // real mode: GPS, compass and motion run; BMKG live data follows you
   useEffect(() => {
-    if (ready && real) return startSensors();
-  }, [ready, real]);
+    // the first visit asks first (LocationAsk), then GPS starts
+    if (ready && real && askedLocation) return startSensors();
+  }, [ready, real, askedLocation]);
   useLiveData(ready && real, from);
   // the first fix becomes the start, unless you already picked one
   // only "do we have a fix yet": the shell must not re-render on every fix
@@ -350,7 +378,20 @@ export function AppShell() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-plan only on these inputs
   useEffect(() => {
     if (ready && from && to && !trip) void run();
-  }, [ready, from, to, moto, modes, scenario, depart, vot, maxOjek]);
+  }, [
+    ready,
+    from,
+    to,
+    moto,
+    modes,
+    scenario,
+    depart,
+    vot,
+    maxOjek,
+    app.access,
+    app.crowd,
+    app.stepFree,
+  ]);
 
   const edit = (f: Field) => set({ editing: f, sheet: "search" });
   const onTime = useCallback((t: number | null) => setTripPos(t), []);
@@ -377,8 +418,9 @@ export function AppShell() {
                 : "home";
 
   return (
-    <MotionConfig reducedMotion="user">
-      <div className="relative h-dvh w-full overflow-clip bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <MotionConfig reducedMotion={lite ? "always" : "user"}>
+      <LiveFavicon />
+      <div className="w-shell relative h-dvh w-full overflow-clip bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
         <div className="absolute inset-0 z-0">
           {glOn === null ? null : glOn ? (
             <MapGL grid={grid} now={now} tripPos={tripPos} />
@@ -386,6 +428,7 @@ export function AppShell() {
             <MapView grid={grid} now={now} tripPos={tripPos} />
           )}
         </div>
+        <WalkAnim lang={lang} tripPos={tripPos} />
 
         {stage && <Presentation grid={grid} />}
         {story && <StoryStudio grid={grid} />}
@@ -726,8 +769,9 @@ export function AppShell() {
                               >
                                 <motion.h1
                                   variants={rise}
-                                  className="text-lg font-bold"
+                                  className="flex items-center gap-2.5 text-lg font-bold"
                                 >
+                                  <LiveMark size={36} label={BRAND.app} />
                                   {BRAND.app}
                                 </motion.h1>
                                 <motion.p
@@ -738,13 +782,23 @@ export function AppShell() {
                                     ? "Pilih tujuan. Kami bandingkan rute tercepat dengan rute yang paling sedikit kehujanan, pakai prakiraan hujan per 15 menit di sepanjang jalan."
                                     : "Pick a destination. We compare the fastest route with the one that keeps you driest, using 15-minute rain forecasts along the way."}
                                 </motion.p>
+                                {real && (
+                                  <motion.div variants={rise}>
+                                    <LocationAsk lang={lang} />
+                                  </motion.div>
+                                )}
                                 <motion.div variants={rise}>
                                   <TravelPicker id="home" />
                                 </motion.div>
                                 {real ? (
-                                  <motion.div variants={rise}>
-                                    <HereCard lang={lang} />
-                                  </motion.div>
+                                  <>
+                                    <motion.div variants={rise}>
+                                      <HereCard lang={lang} />
+                                    </motion.div>
+                                    <motion.div variants={rise}>
+                                      <AroundCard lang={lang} />
+                                    </motion.div>
+                                  </>
                                 ) : (
                                   <>
                                     <motion.p

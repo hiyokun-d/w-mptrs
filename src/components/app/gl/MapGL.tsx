@@ -35,16 +35,22 @@ import {
 import { positionAt } from "@/lib/core/alerts";
 import { wib } from "@/lib/core/eta";
 import { Fleet, type FleetVehicle } from "@/lib/core/fleet";
+import type { NetworkFile } from "@/lib/core/network";
 import { RainField, type RainGrid } from "@/lib/core/rainfield";
 import type { Itinerary, Leg } from "@/lib/core/router";
-import { localNetwork } from "@/lib/local/planner";
+import { localNetworkFile } from "@/lib/local/planner";
+import { loadStopsInfo, useStopsInfo } from "@/lib/local/stops";
+import { liteNow, useLite } from "@/lib/perf";
 import { enableCompass, useSensors } from "@/lib/sensors/location";
 import { chosen, useApp } from "@/lib/store/app";
 import { useLive } from "@/lib/store/live";
 import type { CloudGrid } from "@/lib/weather/clouds";
+import { useAround } from "../AroundCard";
 import { clock } from "../format";
+import { useGuide } from "../HalteGuide";
 import { rainRGBA } from "../rain-colors";
 import { CloudPainter } from "./clouds";
+import { halteFC, showAround, showHalte3d, stopsFC } from "./halte3d";
 import {
   EMPTY,
   type FC,
@@ -126,6 +132,7 @@ const introOK = () => {
   try {
     return (
       !sessionStorage.getItem(INTRO_KEY) &&
+      !liteNow() &&
       !matchMedia("(prefers-reduced-motion: reduce)").matches &&
       !new URLSearchParams(location.search).has("from")
     );
@@ -306,14 +313,19 @@ export default function MapGL({
     sheetPx,
     reports,
     mode,
-    globe,
-    buildings,
+    globe: globePref,
+    buildings: buildingsPref,
     poi,
     warnLayer,
-    clouds,
+    clouds: cloudsPref,
     hexes,
     traffic,
   } = useApp();
+  // old phones: no globe, 3D buildings or animated clouds (see lib/perf)
+  const lite = useLite();
+  const globe = globePref && !lite;
+  const buildings = buildingsPref && !lite;
+  const clouds = cloudsPref && !lite;
   const real = mode === "real";
   const fix = useSensors((s) => s.fix);
   // the compass changes ~10× a second: it is read through a ref and applied
@@ -328,6 +340,13 @@ export default function MapGL({
     locateRef.current = locate;
   }, [locate]);
   const { fleet, fleetMode, follow, stage, set: setGL } = useGL();
+  const liteRef = useRef(lite);
+  useEffect(() => {
+    liteRef.current = lite;
+    mapRef.current?.setPixelRatio(
+      lite ? 1 : Math.min(2, window.devicePixelRatio || 1),
+    );
+  }, [lite]);
 
   const field = useMemo(
     () => new RainField(grid, result?.cells ?? [], result?.depart ?? 0),
@@ -367,7 +386,16 @@ export default function MapGL({
       minZoom: 1,
       maxPitch: 75,
       attributionControl: { compact: true },
-      canvasContextAttributes: { antialias: true },
+      // light mode: a 1× canvas without antialiasing is ~4× fewer pixels
+      // to shade on a 2× screen, and tiles fade in without blending
+      canvasContextAttributes: { antialias: !liteNow() },
+      pixelRatio: liteNow()
+        ? 1
+        : Math.min(
+            2,
+            typeof devicePixelRatio === "number" ? devicePixelRatio : 1,
+          ),
+      fadeDuration: liteNow() ? 0 : 300,
       // fewer tiles kept around: less memory on phones
       maxTileCacheZoomLevels: 3,
     });
@@ -380,7 +408,7 @@ export default function MapGL({
     map.scrollZoom.setZoomRate(1 / 80);
     map.on("load", () => {
       const st0 = useApp.getState();
-      if (st0.globe) map.setProjection({ type: "globe" });
+      if (st0.globe && !liteNow()) map.setProjection({ type: "globe" });
       // biome-ignore lint/suspicious/noExplicitAny: style-spec expression typing
       map.setSky(SKY as any);
       themeBase(map);
@@ -639,8 +667,9 @@ export default function MapGL({
   useEffect(() => {
     if (fleet) return;
     let live = true;
-    localNetwork().then((net) => {
-      if (live && net) setGL({ fleet: new Fleet(net.file) });
+    // the data only: vehicles don't need the routing graph
+    void localNetworkFile().then((file) => {
+      if (live && file) setGL({ fleet: new Fleet(file) });
     });
     return () => {
       live = false;
@@ -1242,7 +1271,8 @@ export default function MapGL({
   useEffect(() => {
     frameRef.current = (ms = 1100) => {
       const map = mapRef.current;
-      if (!map || useGL.getState().stage) return;
+      // the halte tour owns the camera while it plays
+      if (!map || useGL.getState().stage || useGuide.getState().open) return;
       const st = useApp.getState();
       const it = st.trip
         ? chosen(st.result, st.trip.choice)
@@ -1463,7 +1493,7 @@ export default function MapGL({
   // the free map, so most of the screen shows the road ahead
   useEffect(() => {
     const map = mapRef.current;
-    if (!ready || !map) return;
+    if (!ready || !map || useGuide.getState().open) return;
     const h = map.getContainer().clientHeight;
     const free = Math.max(0, h - sheetPx);
     map.easeTo({
@@ -1551,6 +1581,86 @@ export default function MapGL({
     map.scrollZoom.enable(around);
   }, [ready, camOn]);
 
+  // ── the trip's halte and stations in 3D, with their real footbridges ─────
+  const stopsInfo = useStopsInfo((st) => st.info);
+  useEffect(() => {
+    if (shown && !stopsInfo) void loadStopsInfo();
+  }, [shown, stopsInfo]);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    // old phones: the walk animation and the trip list are enough
+    if (lite) {
+      showHalte3d(map, { boxes: EMPTY, jpo: EMPTY }, firstSymbol(map));
+      return;
+    }
+    const trip = halteFC(shown, stopsInfo);
+    let file: NetworkFile | null = null;
+    let live = true;
+    // every halte and station in view, from street zoom; rebuilt only when
+    // the map stops moving
+    const draw = () => {
+      const z = map.getZoom();
+      // facilities (footbridges) come with the first street-level look
+      if (z >= 15.5 && !stopsInfo) void loadStopsInfo();
+      const extra =
+        z >= 15.5 && file
+          ? (() => {
+              const b = map.getBounds();
+              return stopsFC(
+                file,
+                stopsInfo,
+                [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()],
+                trip.ids,
+              );
+            })()
+          : { boxes: [], jpo: [] };
+      showHalte3d(
+        map,
+        {
+          boxes: {
+            type: "FeatureCollection",
+            features: [...trip.boxes.features, ...extra.boxes],
+          },
+          jpo: {
+            type: "FeatureCollection",
+            features: [...trip.jpo.features, ...extra.jpo],
+          },
+        },
+        firstSymbol(map),
+      );
+    };
+    draw();
+    void localNetworkFile().then((f) => {
+      if (!live || !f) return;
+      file = f;
+      draw();
+    });
+    map.on("moveend", draw);
+    return () => {
+      live = false;
+      map.off("moveend", draw);
+    };
+  }, [ready, shown, stopsInfo, lite]);
+
+  // ── stops around you (the "around you" card) ────────────────────────────
+  const around = useAround((st) => st.data);
+  const aroundFocus = useAround((st) => st.focus);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    showAround(map, shown ? null : (around?.stops ?? null));
+  }, [ready, around, shown]);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map || !aroundFocus) return;
+    map.flyTo({
+      center: [aroundFocus.lng, aroundFocus.lat],
+      zoom: Math.max(map.getZoom(), 16.5),
+      duration: liteRef.current ? 0 : 900,
+    });
+  }, [ready, aroundFocus]);
+
   // ── layers the menu turns on and off ────────────────────────────────────
   useEffect(() => {
     const map = mapRef.current;
@@ -1637,6 +1747,8 @@ export default function MapGL({
         Math.hypot(g.lng - c.lng, g.lat - c.lat) < 1e-7
       )
         return;
+      // the halte film has the camera
+      if (useGuide.getState().open) return;
       map.jumpTo(next);
     };
     raf = requestAnimationFrame(tick);
@@ -1689,39 +1801,45 @@ export default function MapGL({
     const atStop = stretch.filter((s) => s.leg === firstLeg);
     let rank = new Map<string, number>();
     let lastRank = 0;
-    let last = 0;
     // the vehicle we already zoomed in on, and until when that move runs
     let folZoomed: string | null = null;
     let folBusy = 0;
-    let raf = 0;
-    // a pan or zoom asks for a fresh picture as soon as it ends
-    const kick = () => {
-      last = 0;
+    // a timer, not a frame loop: between updates the phone can sleep
+    let timer = 0;
+    let stopped = false;
+    const schedule = (ms: number) => {
+      clearTimeout(timer);
+      if (!stopped)
+        timer = window.setTimeout(() => tick(performance.now()), ms);
     };
+    // how often to move the dots: far out a vehicle moves less than a pixel
+    // a second, so every 2–3 s is plenty; up close about once a second.
+    // Old phones (light mode) at half that rate.
+    const period = () => {
+      const fol = useGL.getState().follow;
+      if ((useApp.getState().trip?.speed ?? 1) > 1) return 100;
+      if (fol) return 250;
+      const z = map.getZoom();
+      const base = z < 11.5 ? 2500 : z < 13.5 ? 1500 : z < 15 ? 1000 : 700;
+      return liteRef.current ? base * 2 : base;
+    };
+    // a pan or zoom asks for a fresh picture as soon as it ends
+    const kick = () => schedule(30);
     map.on("moveend", kick);
+    const onVis = () => {
+      if (!document.hidden) schedule(30);
+    };
+    document.addEventListener("visibilitychange", onVis);
     const tick = (ts: number) => {
-      raf = requestAnimationFrame(tick);
+      // hidden tab: stop until it's visible again (onVis restarts)
       if (document.hidden) return;
+      schedule(period());
       const fol = useGL.getState().follow;
       const fast = (useApp.getState().trip?.speed ?? 1) > 1;
       const z = map.getZoom();
-      // how often to move the dots: far out a vehicle moves less than a
-      // pixel a second, so once every 2 s is plenty; up close, 2.5× a second
-      const every = fast
-        ? 80
-        : fol
-          ? 250
-          : z < 11.5
-            ? 2000
-            : z < 13.5
-              ? 1000
-              : z < 15
-                ? 500
-                : 300;
-      if (ts - last < every || ts < folBusy) return;
+      if (ts < folBusy) return;
       // while you drag, leave the worker alone (unless following)
       if (!fol && map.isMoving() && !useGL.getState().stage) return;
-      last = ts;
       const t = tRef.current || Date.now();
       if (atStop.length && ts - lastRank > 2000) {
         lastRank = ts;
@@ -1736,12 +1854,38 @@ export default function MapGL({
       // the city view: trunk lines (rail + BRT) until you zoom into a street,
       // then every bus in view
       const only =
-        focus ?? (fleetMode === "trunk" || z < 13.5 ? trunkList : undefined);
+        focus ??
+        (fleetMode === "trunk" || liteRef.current || z < 13.5
+          ? trunkList
+          : undefined);
       const b = map.getBounds();
-      const vs = fleet.at(t, {
+      const all = fleet.at(t, {
         only,
         bbox: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()],
       });
+      // every re-sent vehicle is re-tiled by the map's worker: merge the
+      // branches of one line that run the same trip (same line within
+      // ~40 m), then keep the ones nearest the middle of the screen
+      const c = map.getCenter();
+      const seen = new Set<string>();
+      const vs = all
+        .filter((v) => {
+          if (v.id === fol || rank.has(v.id)) return true;
+          const k = `${v.route}:${Math.round(v.lat * 2500)}:${Math.round(v.lng * 2500)}`;
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        })
+        .map((v) => ({
+          v,
+          d:
+            v.id === fol || rank.has(v.id)
+              ? -1
+              : (v.lat - c.lat) ** 2 + (v.lng - c.lng) ** 2,
+        }))
+        .sort((a, b2) => a.d - b2.d)
+        .slice(0, focus ? 600 : liteRef.current ? 120 : 400)
+        .map((x) => x.v);
       src()?.setData(vehicleFC(fleet, vs, rank, fol));
       if (fol && !useGL.getState().stage) {
         const v = vs.find((x) => x.id === fol);
@@ -1767,10 +1911,12 @@ export default function MapGL({
         }
       }
     };
-    raf = requestAnimationFrame(tick);
+    schedule(0);
     return () => {
-      cancelAnimationFrame(raf);
+      stopped = true;
+      clearTimeout(timer);
       map.off("moveend", kick);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [ready, fleet, fleetMode, stretch, hasPlan]);
   useEffect(() => {
@@ -1843,7 +1989,10 @@ export default function MapGL({
       )}
 
       {/* callouts: the route explains itself on the map */}
-      <div className="pointer-events-none absolute inset-0 z-[4]">
+      <div
+        data-guide-hide
+        className="pointer-events-none absolute inset-0 z-[4]"
+      >
         {shown && to && (
           <Leader
             scope={leaders}
@@ -2148,6 +2297,7 @@ export default function MapGL({
             }}
             exit={{ opacity: 0, x: 40 }}
             transition={{ type: "spring", stiffness: 380, damping: 30 }}
+            data-guide-hide
             className="pointer-events-auto absolute top-[150px] right-[68px] z-[5] w-44 border-l-4 border-[#33d6ff] bg-[#050b2e]/92 p-2 text-xs text-white shadow-[5px_5px_0_rgba(21,70,255,.7)]"
           >
             <p className="mb-1 truncate text-[10px] font-black tracking-[0.16em] text-[#33d6ff] uppercase">

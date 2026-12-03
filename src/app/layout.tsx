@@ -1,7 +1,11 @@
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono, Inter } from "next/font/google";
 import "./globals.css";
+import { DEFAULT_MARK, markSvg } from "@/components/app/brand/mark";
 import { cn } from "@/lib/utils";
+
+// the first-paint mark: a light rain over the umbrella, drops animated by CSS
+const SPLASH = markSvg({ ...DEFAULT_MARK, rain: 3 }, "s", true);
 
 const inter = Inter({ subsets: ["latin"], variable: "--font-sans" });
 
@@ -20,7 +24,7 @@ export const metadata: Metadata = {
   description:
     "Weather-aware public transport routes for Jakarta: the fastest trip vs the driest, with raincoat alerts.",
   appleWebApp: { capable: true, title: "Dryline", statusBarStyle: "default" },
-  icons: { apple: "/icon-192.png" },
+  icons: { icon: "/icon.svg", apple: "/icon-192.png" },
 };
 
 export const viewport: Viewport = {
@@ -49,7 +53,15 @@ export default function RootLayout({
         inter.variable,
       )}
     >
-      <body className="min-h-full flex flex-col">{children}</body>
+      <body className="min-h-full flex flex-col">
+        <div id="w-splash" aria-hidden="true">
+          {/* biome-ignore lint/security/noDangerouslySetInnerHtml: our own static SVG */}
+          <div dangerouslySetInnerHTML={{ __html: SPLASH }} />
+          <p>Dryline</p>
+          <div className="w-bar" />
+        </div>
+        {children}
+      </body>
     </html>
   );
 }

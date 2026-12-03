@@ -8,6 +8,7 @@ import { gunzipSync } from "node:zlib";
 import { alertText, planAlerts } from "./alerts";
 import { DP_DEFAULTS, legCost, legDose, phi } from "./dp";
 import { motoFactor, rideFactor, trafficFactor } from "./eta";
+import { crowdFactor, StopsInfo, type StopsInfoFile } from "./facilities";
 import { Network, type NetworkFile } from "./network";
 import { plan } from "./plan";
 import { RainField, type RainGrid } from "./rainfield";
@@ -212,5 +213,68 @@ describe("router on the real network", () => {
     const t = performance.now();
     plan(net, dry, blokM, monas, T0, { moto: "none" });
     expect(performance.now() - t).toBeLessThan(1000);
+  });
+});
+
+describe("comfort parameters (app options)", () => {
+  const file = JSON.parse(
+    gunzipSync(readFileSync("public/network/network.json.gz")).toString(),
+  ) as NetworkFile;
+  const net = new Network(file);
+  const info = new StopsInfo(
+    JSON.parse(
+      gunzipSync(readFileSync("public/network/stops-info.json.gz")).toString(),
+    ) as StopsInfoFile,
+  );
+  const kuningan = pt(-6.2389, 106.8306, "Kuningan");
+  const harmoni = pt(-6.1657, 106.8205, "Harmoni");
+  const dry = new RainField(null);
+
+  test("crowding is 1 off-peak and on weekends, > 1 in the weekday peak", () => {
+    // T0 + hours: Wed 08:00 WIB = 01:00Z
+    const peak = Date.parse("2026-11-18T01:00:00Z");
+    const night = Date.parse("2026-11-18T16:00:00Z");
+    const sunday = Date.parse("2026-11-22T01:00:00Z");
+    expect(crowdFactor(peak, "krl")).toBeGreaterThan(1.3);
+    expect(crowdFactor(peak, "transjakarta", "BRT")).toBeGreaterThan(1.2);
+    expect(crowdFactor(peak, "transjakarta", "Royaltrans")).toBe(1);
+    expect(crowdFactor(night, "krl")).toBe(1);
+    expect(crowdFactor(sunday, "transjakarta", "BRT")).toBe(1);
+  });
+
+  test("access legs add real time and stay consistent with the cost", () => {
+    const base = plan(net, dry, kuningan, harmoni, T0, { moto: "none" });
+    const withAcc = plan(net, dry, kuningan, harmoni, T0, {
+      moto: "none",
+      comfort: { access: true },
+      info,
+    });
+    const it = withAcc.options.transit0;
+    expect(it).not.toBeNull();
+    const acc = it?.legs.filter((g) => g.access) ?? [];
+    expect(acc.length).toBeGreaterThan(0);
+    for (const g of acc) expect(g.minutes).toBeGreaterThan(0);
+    // legs still chain in time
+    it?.legs.forEach((g, i) => {
+      if (i) expect(g.t0).toBeCloseTo(it.legs[i - 1].t1, -1);
+    });
+    expect(it?.minutes ?? 0).toBeGreaterThanOrEqual(
+      (base.options.transit0?.minutes ?? 0) - 0.5,
+    );
+  });
+
+  test("without comfort options the result is the paper model", () => {
+    const a = plan(net, dry, kuningan, harmoni, T0, { moto: "none" });
+    const b = plan(net, dry, kuningan, harmoni, T0, { moto: "none", info });
+    expect(b.options.transit0?.cost).toBeCloseTo(a.options.transit0?.cost ?? 0);
+    expect(b.options.transit0?.legs.some((g) => g.access || g.crowd)).toBe(
+      false,
+    );
+  });
+
+  test("ride legs carry stop ids for the halte guide", () => {
+    const r = plan(net, dry, kuningan, harmoni, T0, { moto: "none" });
+    const ride = r.options.transit0?.legs.find((g) => g.kind === "ride");
+    expect(ride?.trip?.boardId).toMatch(/^(tj|krl|mrt|lrt):/);
   });
 });

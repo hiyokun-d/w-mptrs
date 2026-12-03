@@ -57,6 +57,7 @@ export function rainWord(r: number, lang: Lang): string {
 export function legTitle(g: Leg, lang: Lang): string {
   switch (g.kind) {
     case "walk":
+      if (g.access) return accessTitle(g.access, lang);
       return g.to.name ? `${t(lang, "walk")} → ${g.to.name}` : t(lang, "walk");
     case "wait":
       return g.service === "ojek pickup"
@@ -98,3 +99,35 @@ export function serviceText(g: Leg, lang: Lang): string | null {
 /** Stable React key for a leg within one itinerary. */
 export const legKey = (g: Leg) =>
   `${g.kind}-${g.t0}-${g.from.lat.toFixed(5)},${g.from.lng.toFixed(5)}`;
+
+/** the street ↔ platform part of a stop: footbridge, crossing, gates */
+export function accessTitle(a: NonNullable<Leg["access"]>, lang: Lang): string {
+  const id = lang === "id";
+  const inn = a.dir === "in";
+  switch (a.how) {
+    case "jpo":
+      return inn
+        ? id
+          ? `Naik JPO ke halte${a.covered ? " (beratap)" : ""}`
+          : `Footbridge up to the halte${a.covered ? " (roofed)" : ""}`
+        : id
+          ? `Turun lewat JPO${a.covered ? " (beratap)" : ""}`
+          : `Footbridge down to the street${a.covered ? " (roofed)" : ""}`;
+    case "sig":
+      return id
+        ? "Seberang di lampu penyeberangan"
+        : "Cross at the pedestrian lights";
+    case "x":
+      return id ? "Seberang di zebra cross" : "Cross at the zebra crossing";
+    case "station":
+      return inn
+        ? id
+          ? "Masuk stasiun · gate & ke peron"
+          : "Into the station · gates & to the platform"
+        : id
+          ? "Keluar stasiun · peron & gate"
+          : "Out of the station · platform & gates";
+    default:
+      return id ? "Ke peron" : "To the platform";
+  }
+}

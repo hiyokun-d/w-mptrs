@@ -1,5 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { db } from "@/lib/db";
+import { tryDb } from "@/lib/db";
 
 // POST one "is it raining where you are?" answer from a trip.
 // Location is rounded to ~100 m; nothing else about the traveller is kept.
@@ -22,8 +22,8 @@ export async function POST(req: NextRequest) {
     Math.abs(b.lng - 106.8) > 1
   )
     return NextResponse.json({ error: "invalid report" }, { status: 400 });
-  try {
-    const row = await db.rainReport.create({
+  const row = await tryDb((d) =>
+    d.rainReport.create({
       data: {
         deviceId: b.deviceId,
         at: new Date(b.t),
@@ -36,11 +36,10 @@ export async function POST(req: NextRequest) {
         simulated: !!b.simulated,
       },
       select: { id: true },
-    });
-    return NextResponse.json(row);
-  } catch (e) {
-    // table not pushed yet, or the database is down: the app carries on
-    console.warn("[reports]", e);
-    return NextResponse.json({ error: "not saved" }, { status: 503 });
-  }
+    }),
+  );
+  // table not pushed yet, or the database is down: the app carries on
+  // (the report still feeds this session's forecast on the device)
+  if (!row) return NextResponse.json({ error: "not saved" }, { status: 503 });
+  return NextResponse.json(row);
 }

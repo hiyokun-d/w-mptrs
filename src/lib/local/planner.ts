@@ -1,6 +1,7 @@
 "use client";
 
 import type { Alert } from "@/lib/core/alerts";
+import type { ComfortOptions } from "@/lib/core/facilities";
 import {
   Network,
   type NetworkFile,
@@ -20,8 +21,10 @@ import {
   type Scenario,
   scenarioCells,
 } from "@/lib/core/scenarios";
+import { useApp } from "@/lib/store/app";
 import { markCloud } from "@/lib/store/cloud";
 import { db, deviceId } from "./db";
+import { loadStopsInfo } from "./stops";
 
 export interface PlanResponse extends PlanResult {
   network: { version: string; builtAt: string };
@@ -49,10 +52,18 @@ export interface PlanInput {
   reports?: RainReport[];
   /** false for what-if plans (leave later), which are not research data */
   log?: boolean;
+  /** app comfort parameters; taken from the settings when omitted */
+  comfort?: ComfortOptions;
+}
+
+function comfortFromPrefs(): ComfortOptions {
+  const s = useApp.getState();
+  return { access: s.access, crowd: s.crowd, stepFree: s.stepFree };
 }
 
 /** Server first; if the network is down, route on this device. */
-export async function planTrip(input: PlanInput): Promise<PlanResponse> {
+export async function planTrip(raw: PlanInput): Promise<PlanResponse> {
+  const input = { ...raw, comfort: raw.comfort ?? comfortFromPrefs() };
   const depart = input.depart ?? Date.now();
   try {
     const res = await fetch("/api/plan", {
@@ -79,10 +90,37 @@ export async function planTrip(input: PlanInput): Promise<PlanResponse> {
 // ── offline network + rain cache ─────────────────────────────────────────────
 
 let netPromise: Promise<Network | null> | null = null;
+let filePromise: Promise<NetworkFile | null> | null = null;
 
+/** the cached network file, parsed once and shared (≈ 10 ms) */
+function cachedFile(): Promise<NetworkFile | null> {
+  filePromise ??= db.blobs
+    .get("network")
+    .then((blob) => (blob ? (JSON.parse(blob.data) as NetworkFile) : null))
+    .catch(() => null);
+  return filePromise;
+}
+
+/**
+ * The routing graph. Building it (footpaths for every stop) is the costly
+ * part — ~0.2 s on a laptop, seconds on an old phone — so it is only made
+ * when something routes on this device.
+ */
 async function loadCachedNetwork(): Promise<Network | null> {
-  const blob = await db.blobs.get("network");
-  return blob ? new Network(JSON.parse(blob.data) as NetworkFile) : null;
+  const file = await cachedFile();
+  return file ? new Network(file) : null;
+}
+
+/**
+ * Just the network data, for drawing vehicles: no routing graph. Downloads
+ * it the first time.
+ */
+export async function localNetworkFile(): Promise<NetworkFile | null> {
+  if (!(await cachedFile())) {
+    await refreshCaches();
+    filePromise = null;
+  }
+  return cachedFile();
 }
 
 /** The cached network for client-side work (vehicles, the search replay). */
@@ -136,6 +174,7 @@ export async function refreshCaches(serverVersion?: string): Promise<void> {
           savedAt: Date.now(),
         });
         netPromise = null;
+        filePromise = null;
       }
     }
     const rain = await fetch("/api/rain");
@@ -178,6 +217,8 @@ async function planLocally(
       modes: input.modes,
       vot: input.vot,
       maxOjek: input.maxOjek,
+      comfort: input.comfort,
+      info: await loadStopsInfo(),
     },
   );
   return {

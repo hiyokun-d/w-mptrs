@@ -1,5 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { db } from "@/lib/db";
+import { tryDb } from "@/lib/db";
 
 // Real-world evidence from logged trips: how much less rain the weather-aware
 // choice received than the fastest one, on the rain that actually fell.
@@ -24,8 +24,8 @@ function bootstrapMean(xs: number[], n = 2000): [number, number] {
 }
 
 export async function GET(req: NextRequest) {
-  const rows = await db.planLog
-    .findMany({
+  const rows = await tryDb((d) =>
+    d.planLog.findMany({
       where: { realisedAt: { not: null }, scenario: "live" },
       orderBy: { depart: "asc" },
       select: {
@@ -39,8 +39,8 @@ export async function GET(req: NextRequest) {
         realisedFastestDose: true,
         realisedWeatherDose: true,
       },
-    })
-    .catch(() => null);
+    }),
+  );
   if (!rows)
     return NextResponse.json(
       { error: "database unavailable" },

@@ -1,6 +1,6 @@
 import { type NextRequest, NextResponse } from "next/server";
 import type { Prisma } from "@/generated/prisma/client";
-import { db } from "@/lib/db";
+import { tryDb } from "@/lib/db";
 
 interface LogRow {
   deviceId: string;
@@ -50,8 +50,8 @@ export async function POST(req: NextRequest) {
     const r3 = (x: number) => Math.round(x * 1000) / 1000;
     // the database only keeps research rows: when it is down the app keeps
     // working and the device holds the rows until it is back
-    const saved = await db.planLog
-      .createMany({
+    const saved = await tryDb((d) =>
+      d.planLog.createMany({
         data: rows.map((r) => ({
           deviceId: r.deviceId,
           depart: new Date(r.depart),
@@ -72,11 +72,8 @@ export async function POST(req: NextRequest) {
           fastest: r.fastest ?? undefined,
           weatherAware: r.weatherAware ?? undefined,
         })),
-      })
-      .catch((e: unknown) => {
-        console.warn("[history] database unavailable:", e);
-        return null;
-      });
+      }),
+    );
     if (!saved)
       return NextResponse.json({ error: "database offline" }, { status: 503 });
     return NextResponse.json({ saved: saved.count }, { status: 201 });
@@ -103,18 +100,22 @@ export async function POST(req: NextRequest) {
       { status: 400 },
     );
   }
-  const entry = await db.routeHistory.create({
-    data: {
-      originLat: origin.lat,
-      originLng: origin.lng,
-      destinationLat: destination.lat,
-      destinationLng: destination.lng,
-      chosenMode,
-      weatherIntensity,
-      discomfortScore,
-      routeLabel: routeLabel ?? "fastest",
-    },
-  });
+  const entry = await tryDb((d) =>
+    d.routeHistory.create({
+      data: {
+        originLat: origin.lat,
+        originLng: origin.lng,
+        destinationLat: destination.lat,
+        destinationLng: destination.lng,
+        chosenMode,
+        weatherIntensity,
+        discomfortScore,
+        routeLabel: routeLabel ?? "fastest",
+      },
+    }),
+  );
+  if (!entry)
+    return NextResponse.json({ error: "database offline" }, { status: 503 });
   return NextResponse.json(entry, { status: 201 });
 }
 
@@ -124,9 +125,14 @@ export async function GET(req: NextRequest) {
     Number.parseInt(searchParams.get("limit") ?? "50", 10),
     200,
   );
-  const history = await db.routeHistory.findMany({
-    orderBy: { createdAt: "desc" },
-    take: limit,
+  const history = await tryDb((d) =>
+    d.routeHistory.findMany({
+      orderBy: { createdAt: "desc" },
+      take: limit,
+    }),
+  );
+  // plan B: an empty history instead of an error page
+  return NextResponse.json(history ?? [], {
+    headers: history ? {} : { "x-db": "offline" },
   });
-  return NextResponse.json(history);
 }

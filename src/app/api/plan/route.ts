@@ -11,7 +11,7 @@ import {
   scenarioCells,
   validCells,
 } from "@/lib/core/scenarios";
-import { getNetwork } from "@/lib/server/network";
+import { getNetwork, getStopsInfo } from "@/lib/server/network";
 
 const TRANSIT_MODES = ["transjakarta", "krl", "mrt", "lrt"] as const;
 
@@ -33,6 +33,8 @@ interface Body {
   maxOjek?: number;
   reports?: RainReport[];
   cells?: unknown;
+  /** app comfort parameters: access time, crowding, step-free */
+  comfort?: { access?: unknown; crowd?: unknown; stepFree?: unknown };
 }
 
 const inBox = (p: { lat: number; lng: number } | undefined) =>
@@ -69,13 +71,14 @@ export async function POST(req: NextRequest) {
   // straight lines): the nearest stop across a river is not the nearest
   // walk. Looked up while the rest loads.
   const walking = getNetwork().then((n) => realWalks(n, body.from, body.to));
-  const [net, grid, motoRoad, walkM] = await Promise.all([
+  const [net, grid, motoRoad, walkM, info] = await Promise.all([
     getNetwork(),
     getRainGrid().catch(() => null),
     body.moto === "none"
       ? Promise.resolve(null)
       : road("car", body.from, body.to),
     walking,
+    getStopsInfo(),
   ]);
   // travellers' "it's raining here" reports join the forecast
   const reports = (Array.isArray(body.reports) ? body.reports : [])
@@ -105,6 +108,12 @@ export async function POST(req: NextRequest) {
     motoRoad: motoRoad ?? undefined,
     vot: Math.min(10_000, Math.max(0, Number(body.vot ?? 0) || 0)),
     maxOjek: Math.min(1_000_000, Math.max(0, Number(body.maxOjek ?? 0) || 0)),
+    comfort: {
+      access: body.comfort?.access === true,
+      crowd: body.comfort?.crowd === true,
+      stepFree: body.comfort?.stepFree === true,
+    },
+    info,
   });
 
   await snapWalks(result);

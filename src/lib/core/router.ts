@@ -21,6 +21,15 @@ import {
   trafficFactor,
   wib,
 } from "./eta";
+import {
+  type Access,
+  type AccessHow,
+  accessOf,
+  type ComfortOptions,
+  crowdFactor,
+  STEP_FREE_PENALTY_MIN,
+  type StopsInfo,
+} from "./facilities";
 import { MinHeap } from "./heap";
 import {
   haversine,
@@ -54,6 +63,23 @@ export interface Leg {
   /** rain received (mm) */
   dose: number;
   cost: number;
+  /**
+   * App comfort extras in perceived minutes (crowding, step-free), already
+   * inside `cost`; not part of the evaluated DP model.
+   */
+  extra?: number;
+  /** ride leg: the crowding multiplier applied (1 = none / off) */
+  crowd?: number;
+  /** walk leg that is the street ↔ platform part of a stop */
+  access?: {
+    how: AccessHow;
+    covered: boolean;
+    stairsOnly: boolean;
+    /** network stop id */
+    stop: string;
+    /** "in": onto the platform, "out": off it */
+    dir: "in" | "out";
+  };
   path: LatLng[];
   route?: Pick<RouteInfo, "short" | "long" | "color" | "cat" | "mixed"> & {
     /** a private car drives as a "ride" leg: sheltered, w = 1, E = 0 */
@@ -74,6 +100,12 @@ export interface Leg {
     pattern: number;
     board: number;
     alight: number;
+    /** network stop ids (stable across rebuilds, unlike the indices) */
+    boardId: string;
+    alightId: string;
+    /** stop kinds: 0 BRT halte, 1 roadside, 2 KRL, 3 MRT, 4 LRT */
+    boardKind: number;
+    alightKind: number;
   };
   stops?: number;
   /** ride leg: every stop after boarding, up to and including the alight
@@ -125,6 +157,10 @@ export interface PlanOptions extends Partial<DPParams> {
   vot?: number;
   /** don't recommend an ojek costing more than this (Rp). 0 = no cap */
   maxOjek?: number;
+  /** app comfort parameters (off when omitted: the paper's DP model) */
+  comfort?: ComfortOptions;
+  /** halte and station facilities, for comfort.access / stepFree */
+  info?: StopsInfo | null;
 }
 
 export const TRANSFER_PENALTY_MIN = 3;
@@ -179,6 +215,11 @@ interface Label {
   boards: number;
   sheltered: boolean;
   service: string;
+  /** stop whose platform you leave / reach on this walk (−1 none) */
+  accOut: number;
+  accIn: number;
+  /** comfort extras on this step, perceived minutes */
+  extra: number;
 }
 
 export class Router {
@@ -246,6 +287,36 @@ export class Router {
       walkSec: 0,
       sheltered: false,
       service: "",
+      accOut: -1,
+      accIn: -1,
+      extra: 0,
+    };
+
+    // street ↔ platform time at a stop (app comfort option)
+    const comfort = opt.comfort ?? {};
+    const accCache = new Map<number, Access>();
+    const accessAt = (stop: number): Access | null => {
+      if (!comfort.access && !comfort.stepFree) return null;
+      let a = accCache.get(stop);
+      if (!a) {
+        a = accessOf(S.kind[stop], opt.info?.get(S.id[stop]));
+        if (!comfort.access) a = { ...a, sec: 0 };
+        accCache.set(stop, a);
+      }
+      return a.sec > 0 || a.stairsOnly ? a : null;
+    };
+    /** seconds, cost and extra of using a stop's access at time t */
+    const accessCost = (stop: number, t: number) => {
+      const a = accessAt(stop);
+      if (!a) return { sec: 0, cost: 0, extra: 0 };
+      const r = a.covered ? 0 : this.rain.at(S.lat[stop], S.lng[stop], t);
+      const extra =
+        comfort.stepFree && a.stairsOnly ? STEP_FREE_PENALTY_MIN : 0;
+      return {
+        sec: a.sec,
+        cost: legCost(a.sec / 60, "walk", r, p) + extra,
+        extra,
+      };
     };
 
     const walkCost = (
@@ -272,22 +343,26 @@ export class Router {
       const meters = realFrom ? realFrom.get(stop) : near.meters;
       if (meters === undefined || meters > accessM * 1.5) continue;
       const sec = realFrom ? streetWalkSeconds(meters) : walkSeconds(meters);
+      const ac = accessCost(stop, depart + sec * 1000);
       relax(stop, {
         ...blank,
-        cost: walkCost(
-          from.lat,
-          from.lng,
-          S.lat[stop],
-          S.lng[stop],
-          depart,
-          sec,
-          false,
-        ),
-        t: depart + sec * 1000,
+        cost:
+          walkCost(
+            from.lat,
+            from.lng,
+            S.lat[stop],
+            S.lng[stop],
+            depart,
+            sec,
+            false,
+          ) + ac.cost,
+        t: depart + (sec + ac.sec) * 1000,
         prev: -1,
         how: 0,
         walkSec: sec,
         boards: 0,
+        accIn: ac.sec || ac.extra ? stop : -1,
+        extra: ac.extra,
       });
     }
     const direct = haversine(from.lat, from.lng, to.lat, to.lng);
@@ -344,16 +419,26 @@ export class Router {
       const eg = egress.get(s);
       if (eg !== undefined) {
         const sec = eg;
+        // leaving the platform: straight off a ride, or after crossing
+        // between platforms of the same halte
+        const ac =
+          L.how === 2 || (L.how === 1 && L.sheltered)
+            ? accessCost(s, t)
+            : { sec: 0, cost: 0, extra: 0 };
+        const t1 = t + ac.sec * 1000;
         relax(DEST, {
           ...blank,
           cost:
             L.cost +
-            walkCost(S.lat[s], S.lng[s], to.lat, to.lng, t, sec, false),
-          t: t + sec * 1000,
+            ac.cost +
+            walkCost(S.lat[s], S.lng[s], to.lat, to.lng, t1, sec, false),
+          t: t1 + sec * 1000,
           prev: s,
           how: 3,
           walkSec: sec,
           boards: L.boards,
+          accOut: ac.sec || ac.extra ? s : -1,
+          extra: ac.extra,
         });
       }
 
@@ -361,25 +446,35 @@ export class Router {
       if (L.how === 2) {
         for (const f of net.foot[s]) {
           if (done[f.to]) continue;
+          // between platforms of one halte you never reach the street
+          const none = { sec: 0, cost: 0, extra: 0 };
+          const out = f.sheltered ? none : accessCost(s, t);
+          const t1 = t + out.sec * 1000;
+          const inn = f.sheltered ? none : accessCost(f.to, t1 + f.sec * 1000);
           relax(f.to, {
             ...blank,
             cost:
               L.cost +
+              out.cost +
               walkCost(
                 S.lat[s],
                 S.lng[s],
                 S.lat[f.to],
                 S.lng[f.to],
-                t,
+                t1,
                 f.sec,
                 f.sheltered,
-              ),
-            t: t + f.sec * 1000,
+              ) +
+              inn.cost,
+            t: t1 + (f.sec + inn.sec) * 1000,
             prev: s,
             how: 1,
             walkSec: f.sec,
             sheltered: f.sheltered,
             boards: L.boards,
+            accOut: out.sec || out.extra ? s : -1,
+            accIn: inn.sec || inn.extra ? f.to : -1,
+            extra: out.extra + inn.extra,
           });
         }
       }
@@ -459,17 +554,24 @@ export class Router {
         }
       }
       const penalty = L.boards > 0 ? TRANSFER_PENALTY_MIN : 0;
-      const boardCost = (wait: number, ride: number) =>
+      /** perceived minutes for crowding on a ride starting at time tr */
+      const crowdExtra = (pattern: number, tr: number, ride: number) => {
+        if (!comfort.crowd) return 0;
+        const r = R[P[pattern].route];
+        return (ride / 60) * (crowdFactor(tr, r.mode, r.cat) - 1);
+      };
+      const boardCost = (wait: number, ride: number, pattern: number) =>
         penalty +
         legCost(wait / 60, "wait", 0, p) +
-        legCost(ride / 60, "ride", 0, p);
+        legCost(ride / 60, "ride", 0, p) +
+        crowdExtra(pattern, t + wait * 1000, ride);
       for (const [target, a] of freq) {
         const wait = 0.5 / a.f;
         const tm = timed.get(target);
         if (tm && tm.arrive <= wait + a.ride) continue;
         relax(target, {
           ...blank,
-          cost: L.cost + boardCost(wait, a.ride),
+          cost: L.cost + boardCost(wait, a.ride, a.pattern),
           t: t + (wait + a.ride) * 1000,
           prev: s,
           how: 2,
@@ -487,7 +589,7 @@ export class Router {
         if (fa && 0.5 / fa.f + fa.ride < o.arrive) continue;
         relax(target, {
           ...blank,
-          cost: L.cost + boardCost(o.wait, o.ride),
+          cost: L.cost + boardCost(o.wait, o.ride, o.pattern),
           t: t + o.arrive * 1000,
           prev: s,
           how: 2,
@@ -503,7 +605,7 @@ export class Router {
     }
     this.stats.ms = performance.now() - started;
     if (!labels[DEST]) return null;
-    return this.build(labels as Label[], DEST, from, to, depart, p);
+    return this.build(labels as Label[], DEST, from, to, depart, p, opt);
   }
 
   private build(
@@ -513,9 +615,36 @@ export class Router {
     to: Point,
     depart: number,
     p: DPParams,
+    opt: PlanOptions = {},
   ): Itinerary {
     const net = this.net;
     const S = net.file.stops;
+    const comfort = opt.comfort ?? {};
+    const crowdOf = (route: RouteInfo, at: number) => {
+      if (!comfort.crowd) return {};
+      const crowd = crowdFactor(at, route.mode, route.cat);
+      return crowd > 1 ? { crowd } : {};
+    };
+    /** the street ↔ platform part of a stop, as its own short walk */
+    const accessLeg = (stop: number, at: number, dir: "in" | "out") => {
+      const a = accessOf(S.kind[stop], opt.info?.get(S.id[stop]));
+      const sec = comfort.access ? a.sec : 0;
+      const extra =
+        comfort.stepFree && a.stairsOnly ? STEP_FREE_PENALTY_MIN : 0;
+      if (!sec && !extra) return null;
+      const here = pt(stop);
+      return this.leg("walk", here, here, at, sec, p, [[here.lat, here.lng]], {
+        place: a.covered ? "station" : "none",
+        extra,
+        access: {
+          how: a.how,
+          covered: a.covered,
+          stairsOnly: a.stairsOnly,
+          stop: S.id[stop],
+          dir,
+        },
+      });
+    };
     const chain: { node: number; l: Label }[] = [];
     for (let n = dest; n !== -1; n = labels[n].prev)
       chain.unshift({ node: n, l: labels[n] });
@@ -535,7 +664,13 @@ export class Router {
         const boardStop = pat.stops[l.board];
         const kind = S.kind[boardStop];
         const place: WaitPlace =
-          kind === 0 ? "halte" : kind === 1 ? "roadside" : "station";
+          kind === 0
+            ? "halte"
+            : kind === 1
+              ? opt.info?.get(S.id[boardStop])?.s === 2
+                ? "shelter"
+                : "roadside"
+              : "station";
         legs.push(
           this.leg(
             "wait",
@@ -604,12 +739,24 @@ export class Router {
                 pattern: l.pattern,
                 board: pat.stops[l.board],
                 alight: pat.stops[l.alight],
+                boardId: S.id[pat.stops[l.board]],
+                alightId: S.id[pat.stops[l.alight]],
+                boardKind: S.kind[pat.stops[l.board]],
+                alightKind: S.kind[pat.stops[l.alight]],
               },
+              ...crowdOf(route, t),
             },
           ),
         );
         t += l.rideSec * 1000;
       } else {
+        if (l.accOut >= 0) {
+          const g = accessLeg(l.accOut, t, "out");
+          if (g) {
+            legs.push(g);
+            t = g.t1;
+          }
+        }
         legs.push(
           this.leg(
             "walk",
@@ -628,11 +775,18 @@ export class Router {
           ),
         );
         t += l.walkSec * 1000;
+        if (l.accIn >= 0) {
+          const g = accessLeg(l.accIn, t, "in");
+          if (g) {
+            legs.push(g);
+            t = g.t1;
+          }
+        }
       }
       here = target;
     }
     return summarise(
-      legs.filter((g) => g.minutes > 0.05 || g.kind === "ride"),
+      legs.filter((g) => g.minutes > 0.05 || g.kind === "ride" || g.access),
       net,
       "transit",
       p,
@@ -667,9 +821,10 @@ export class Router {
         kind === "walk" ? "none" : (extra.place ?? "none"),
         rain,
       ),
-      cost: legCost(minutes, kind, rain, p),
       path,
       ...extra,
+      cost: legCost(minutes, kind, rain, p) + extraOf({ ...extra, minutes }),
+      extra: extraOf({ ...extra, minutes }) || undefined,
     };
   }
 
@@ -1072,9 +1227,17 @@ export function headwayAt(pat: Pattern, t: number): number {
   return 600;
 }
 
+/** comfort extras of a leg in perceived minutes: step-free, crowding */
+function extraOf(g: Pick<Leg, "extra" | "crowd" | "minutes">): number {
+  return (g.crowd ? g.minutes * (g.crowd - 1) : 0) + (g.extra ?? 0);
+}
+
 export function costOf(it: Itinerary, p: DPParams): number {
   return (
-    it.legs.reduce((a, g) => a + legCost(g.minutes, g.kind, g.rain, p), 0) +
+    it.legs.reduce(
+      (a, g) => a + legCost(g.minutes, g.kind, g.rain, p) + (g.extra ?? 0),
+      0,
+    ) +
     TRANSFER_PENALTY_MIN * it.transfers
   );
 }

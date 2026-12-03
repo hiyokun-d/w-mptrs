@@ -70,6 +70,15 @@ export interface Prefs {
   vot: number;
   /** max ojek fare to recommend; 0 = no cap */
   maxOjek: number;
+  /** app comfort parameters (not the paper's DP model): street ↔ platform
+   *  time (JPO, crossings, station gates), peak crowding, step-free */
+  access: boolean;
+  crowd: boolean;
+  stepFree: boolean;
+  /** light mode for old phones: "auto" decides from the device */
+  lite: "auto" | "on" | "off";
+  /** the first-run "use my precise location" step was answered */
+  askedLocation: boolean;
 }
 
 interface State extends Prefs {
@@ -124,6 +133,11 @@ export const useApp = create<State>()((set, get) => ({
   traffic: false,
   vot: 500,
   maxOjek: 0,
+  access: true,
+  crowd: true,
+  stepFree: false,
+  lite: "auto",
+  askedLocation: false,
   from: null,
   to: null,
   depart: null,

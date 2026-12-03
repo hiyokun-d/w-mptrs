@@ -316,3 +316,185 @@
     radial-gradient(1.5px 1.5px at 58% 36%, #fff8 50%, transparent 51%),
     radial-gradient(ellipse at 50% 40%, #13227a 0%, #050b2e 70%);
 }
+
+/* ── the live mark ─────────────────────────────────────────────────────── */
+.w-mark-drop {
+  animation: w-mark-drop 0.9s linear infinite;
+  animation-delay: calc(var(--i) * -0.17s);
+}
+@keyframes w-mark-drop {
+  0% {
+    transform: translate(6px, -26px);
+    opacity: 0;
+  }
+  25% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-6px, 30px);
+    opacity: 0;
+  }
+}
+.w-mark-sun {
+  animation: w-mark-spin 18s linear infinite;
+}
+@keyframes w-mark-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.w-mark-twinkle {
+  animation: w-mark-twinkle 2.4s ease-in-out infinite alternate;
+}
+@keyframes w-mark-twinkle {
+  from {
+    opacity: 0.3;
+  }
+}
+.w-mark-bob {
+  animation: w-mark-bob 0.7s ease-in-out infinite alternate;
+}
+@keyframes w-mark-bob {
+  from {
+    transform: translateY(8px) rotate(-6deg);
+  }
+  to {
+    transform: translateY(-10px) rotate(6deg);
+  }
+}
+.w-mark-you {
+  animation: w-mark-you 1.2s ease-in-out infinite;
+}
+@keyframes w-mark-you {
+  50% {
+    transform: scale(1.35);
+  }
+}
+.w-mark-alert {
+  animation: w-mark-alert 1.4s ease-in-out infinite;
+}
+@keyframes w-mark-alert {
+  50% {
+    opacity: 0.35;
+  }
+}
+.w-mark-shake {
+  animation: w-mark-shake 0.6s cubic-bezier(0.36, 0.07, 0.19, 0.97);
+}
+@keyframes w-mark-shake {
+  20% {
+    transform: rotate(-12deg) scale(1.08);
+  }
+  40% {
+    transform: rotate(10deg) scale(1.08);
+  }
+  60% {
+    transform: rotate(-6deg);
+  }
+  80% {
+    transform: rotate(3deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .w-mark-drop,
+  .w-mark-sun,
+  .w-mark-twinkle,
+  .w-mark-bob,
+  .w-mark-you,
+  .w-mark-alert,
+  .w-mark-shake {
+    animation: none;
+  }
+}
+
+/* ── first paint: the mark while the app loads (server-rendered, no JS) ── */
+#w-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: #f0f9ff;
+  transition: opacity 0.22s ease-out;
+  /* failsafe: gone after 2.5 s even if scripts never run */
+  animation: w-splash-out 0.25s ease-out 2.5s forwards;
+}
+#w-splash.w-gone {
+  opacity: 0;
+  pointer-events: none;
+}
+#w-splash svg {
+  width: 88px;
+  height: 88px;
+  border-radius: 22%;
+  animation: w-splash-pop 0.35s cubic-bezier(0.2, 1.4, 0.4, 1) both;
+  box-shadow: 0 10px 30px rgb(2 132 199 / 0.3);
+}
+#w-splash p {
+  margin: 0;
+  font:
+    600 15px / 1 system-ui,
+    sans-serif;
+  color: #0369a1;
+  letter-spacing: 0.02em;
+  animation: w-splash-pop 0.35s 0.08s both;
+}
+#w-splash .w-bar {
+  width: 96px;
+  height: 3px;
+  border-radius: 3px;
+  background: rgb(2 132 199 / 0.15);
+  overflow: hidden;
+}
+#w-splash .w-bar::after {
+  content: "";
+  display: block;
+  width: 40%;
+  height: 100%;
+  border-radius: 3px;
+  background: #0284c7;
+  animation: w-splash-bar 0.8s ease-in-out infinite;
+}
+@keyframes w-splash-pop {
+  from {
+    transform: scale(0.6);
+    opacity: 0;
+  }
+}
+@keyframes w-splash-bar {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+@keyframes w-splash-out {
+  to {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+@media (prefers-color-scheme: dark) {
+  #w-splash {
+    background: #020617;
+  }
+  #w-splash p {
+    color: #7dd3fc;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #w-splash svg,
+  #w-splash p,
+  #w-splash .w-bar::after {
+    animation: none;
+  }
+}
+
+/* while the halte walk plays, the route's callouts step aside */
+.w-walking [data-guide-hide] {
+  visibility: hidden;
+}

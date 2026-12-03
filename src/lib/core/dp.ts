@@ -32,7 +32,7 @@ export function phi(
 export type LegKind = "walk" | "wait" | "ride" | "moto";
 
 /** Where a wait happens decides how much rain reaches you. */
-export type WaitPlace = "halte" | "roadside" | "station" | "none";
+export type WaitPlace = "halte" | "roadside" | "shelter" | "station" | "none";
 
 /** Value-of-time weights: out-of-vehicle time feels 1.5× longer. */
 export const W = { walk: 1.5, wait: 1.5, ride: 1, moto: 1 } as const;
@@ -40,7 +40,8 @@ export const W = { walk: 1.5, wait: 1.5, ride: 1, moto: 1 } as const;
 /**
  * True exposure, used to score rain dose and to raise alerts.
  * BRT haltes are roofed but open-sided (0.4); a roadside stop is often a
- * pole or a small shelter (1.0); rail stations are enclosed (0.1).
+ * bare pole (1.0) or, where OpenStreetMap records one, a small roofed
+ * shelter (0.5); rail stations are enclosed (0.1).
  */
 export function exposure(kind: LegKind, place: WaitPlace = "none"): number {
   switch (kind) {
@@ -54,9 +55,11 @@ export function exposure(kind: LegKind, place: WaitPlace = "none"): number {
         ? 0.4
         : place === "roadside"
           ? 1
-          : place === "station"
-            ? 0.1
-            : 0;
+          : place === "shelter"
+            ? 0.5
+            : place === "station"
+              ? 0.1
+              : 0;
   }
 }
 

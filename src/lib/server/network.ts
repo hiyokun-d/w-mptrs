@@ -2,6 +2,7 @@ import "server-only";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
+import { StopsInfo, type StopsInfoFile } from "@/lib/core/facilities";
 import { Network, type NetworkFile } from "@/lib/core/network";
 
 // The network built by scripts/build-network.ts, loaded once per server
@@ -26,4 +27,28 @@ export async function getNetwork(): Promise<Network> {
     });
   }
   return net.p;
+}
+
+// Halte and station facilities (scripts/stop-facilities.ts). Optional: the
+// planner works without them, it just can't price access time.
+const INFO = path.join(process.cwd(), "public/network/stops-info.json.gz");
+let info: { mtime: number; p: Promise<StopsInfo | null> } | null = null;
+
+export async function getStopsInfo(): Promise<StopsInfo | null> {
+  const mtime = await stat(INFO)
+    .then((s) => s.mtimeMs)
+    .catch(() => -1);
+  if (mtime < 0) return null;
+  if (info?.mtime !== mtime) {
+    const p = readFile(INFO)
+      .then(
+        (buf) =>
+          new StopsInfo(
+            JSON.parse(gunzipSync(buf).toString("utf8")) as StopsInfoFile,
+          ),
+      )
+      .catch(() => null);
+    info = { mtime, p };
+  }
+  return info.p;
 }

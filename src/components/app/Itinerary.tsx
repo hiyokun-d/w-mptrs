@@ -23,6 +23,7 @@ import {
   rainWord,
   serviceText,
 } from "./format";
+import { HalteGuide } from "./HalteGuide";
 import { rise, spring, stagger } from "./motion";
 import { rainCss } from "./rain-colors";
 
@@ -90,7 +91,7 @@ export function LegList({ it, lang }: { it: Itinerary; lang: Lang }) {
       animate="show"
       className="relative ml-2 border-l-2 border-slate-200 dark:border-slate-800"
     >
-      {it.legs.map((g) => {
+      {it.legs.map((g, gi) => {
         const exposed =
           (g.kind === "walk" && g.place !== "station") ||
           g.kind === "moto" ||
@@ -131,6 +132,29 @@ export function LegList({ it, lang }: { it: Itinerary; lang: Lang }) {
                 </span>
               ) : null}
               {svc && <span>{svc}</span>}
+              {g.kind === "wait" && g.place === "roadside" && (
+                <span>{lang === "id" ? "halte tanpa atap" : "no shelter"}</span>
+              )}
+              {g.kind === "wait" && g.place === "shelter" && (
+                <span>{lang === "id" ? "ada shelter" : "sheltered stop"}</span>
+              )}
+              {g.access?.stairsOnly && (
+                <span className="font-medium text-amber-700 dark:text-amber-400">
+                  {lang === "id" ? "tangga saja" : "stairs only"}
+                </span>
+              )}
+              {g.kind === "ride" && g.crowd && g.crowd > 1.15 && (
+                <span
+                  title={
+                    lang === "id"
+                      ? `Jam sibuk: waktu terasa ×${g.crowd.toFixed(2)}`
+                      : `Peak hour: time feels ×${g.crowd.toFixed(2)}`
+                  }
+                  className="rounded-full bg-rose-50 px-1.5 py-0.5 font-medium text-rose-700 dark:bg-rose-950 dark:text-rose-300"
+                >
+                  {lang === "id" ? "padat · jam sibuk" : "crowded · peak"}
+                </span>
+              )}
               {g.rain >= 0.5 && (
                 <span
                   className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-medium text-white"
@@ -150,8 +174,14 @@ export function LegList({ it, lang }: { it: Itinerary; lang: Lang }) {
                 </span>
               )}
             </div>
+            {g.kind === "ride" && g.trip?.boardId && (
+              <HalteGuide it={it} ri={gi} dir="in" lang={lang} />
+            )}
             {g.kind === "ride" && g.via && g.via.length > 0 && (
               <Stops via={g.via} color={g.route?.color} lang={lang} />
+            )}
+            {g.kind === "ride" && g.trip?.alightId && (
+              <HalteGuide it={it} ri={gi} dir="out" lang={lang} />
             )}
           </motion.li>
         );
