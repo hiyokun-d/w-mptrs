@@ -34,7 +34,7 @@ export interface Pref {
 }
 
 export interface Blob {
-  key: "network" | "rain" | "stops";
+  key: "network" | "rain" | "stops" | "indoor";
   version: string;
   data: string;
   savedAt: number;

@@ -1,3 +1,4 @@
+import type { IndoorFile } from "@/lib/core/indoor";
 import "server-only";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -51,4 +52,23 @@ export async function getStopsInfo(): Promise<StopsInfo | null> {
     info = { mtime, p };
   }
   return info.p;
+}
+
+// ── station / halte interiors (scripts/stop-indoor.ts) ─────────────────────
+
+const INDOOR = path.join(process.cwd(), "public/network/indoor.json.gz");
+let indoor: { mtime: number; p: Promise<IndoorFile | null> } | null = null;
+
+export async function getIndoor(): Promise<IndoorFile | null> {
+  const mtime = await stat(INDOOR)
+    .then((s) => s.mtimeMs)
+    .catch(() => -1);
+  if (mtime < 0) return null;
+  if (indoor?.mtime !== mtime) {
+    const p = readFile(INDOOR)
+      .then((buf) => JSON.parse(gunzipSync(buf).toString("utf8")) as IndoorFile)
+      .catch(() => null);
+    indoor = { mtime, p };
+  }
+  return indoor.p;
 }

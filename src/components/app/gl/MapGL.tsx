@@ -8,6 +8,7 @@ import {
   polygonToCells,
 } from "h3-js";
 import {
+  ChevronDown,
   Compass,
   Crosshair,
   Minus,
@@ -38,6 +39,7 @@ import { Fleet, type FleetVehicle } from "@/lib/core/fleet";
 import type { NetworkFile } from "@/lib/core/network";
 import { RainField, type RainGrid } from "@/lib/core/rainfield";
 import type { Itinerary, Leg } from "@/lib/core/router";
+import { loadIndoor, useIndoor } from "@/lib/local/indoor";
 import { localNetworkFile } from "@/lib/local/planner";
 import { loadStopsInfo, useStopsInfo } from "@/lib/local/stops";
 import { liteNow, useLite } from "@/lib/perf";
@@ -48,9 +50,18 @@ import type { CloudGrid } from "@/lib/weather/clouds";
 import { useAround } from "../AroundCard";
 import { clock } from "../format";
 import { useGuide } from "../HalteGuide";
+import { InsideBar } from "../InsideBar";
 import { rainRGBA } from "../rain-colors";
 import { CloudPainter } from "./clouds";
-import { halteFC, showAround, showHalte3d, stopsFC } from "./halte3d";
+import {
+  halteFC,
+  indoorFC,
+  showAround,
+  showHalte3d,
+  showIndoor,
+  stopsFC,
+} from "./halte3d";
+import { updateInside, useInside } from "./inside";
 import {
   EMPTY,
   type FC,
@@ -361,6 +372,8 @@ export default function MapGL({
   // the callouts: info boxes tied to the route by leader lines
   const leaders = useMemo(() => new Leaders(), []);
   const boardEl = useRef<HTMLDivElement>(null);
+  // the departure board starts folded to one line
+  const [boardOpen, setBoardOpen] = useState(false);
   useEffect(() => {
     leaders.avoid = [() => boardEl.current];
   }, [leaders]);
@@ -1586,6 +1599,7 @@ export default function MapGL({
   useEffect(() => {
     if (shown && !stopsInfo) void loadStopsInfo();
   }, [shown, stopsInfo]);
+  const indoor = useIndoor((st) => st.file);
   useEffect(() => {
     const map = mapRef.current;
     if (!ready || !map) return;
@@ -1603,30 +1617,74 @@ export default function MapGL({
       const z = map.getZoom();
       // facilities (footbridges) come with the first street-level look
       if (z >= 15.5 && !stopsInfo) void loadStopsInfo();
+      const b = map.getBounds();
+      const box: [number, number, number, number] = [
+        b.getWest(),
+        b.getSouth(),
+        b.getEast(),
+        b.getNorth(),
+      ];
+      // inside the stations and halte: real shells, generated interiors
+      if (z >= 15.5 && !indoor) void loadIndoor();
+      // close in over a station: step inside it
+      const c = map.getCenter();
+      const view = updateInside(indoor, z, c.lat, c.lng);
+      const inside =
+        z >= 15.5
+          ? indoorFC(indoor, box, 12, view)
+          : { solid: [], shell: [], labels: [], stops: new Set<string>() };
+      const skip = new Set([...trip.ids, ...inside.stops]);
+      // x-ray: the city's buildings go see-through around a station so its
+      // inside shows
+      const xray = view
+        ? 0.07
+        : inside.solid.length > 0 && z >= 16.3
+          ? 0.28
+          : 0.8;
+      // (the walk animation sets its own)
+      // (the walk animation sets its own, except inside)
+      if (
+        map.getLayer("building-3d") &&
+        xray !==
+          map.getPaintProperty("building-3d", "fill-extrusion-opacity") &&
+        (view || !useGuide.getState().open)
+      ) {
+        map.setPaintProperty("building-3d", "fill-extrusion-opacity", xray);
+      }
       const extra =
         z >= 15.5 && file
-          ? (() => {
-              const b = map.getBounds();
-              return stopsFC(
-                file,
-                stopsInfo,
-                [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()],
-                trip.ids,
-              );
-            })()
+          ? stopsFC(
+              file,
+              stopsInfo,
+              box,
+              skip,
+              60,
+              // roadside poles (JakLingko, feeders) from closer in
+              z >= 16.8,
+            )
           : { boxes: [], jpo: [] };
+      // a trip stop with an interior shows the interior, not the schematic
+      const tripBoxes = trip.boxes.features.filter(
+        (f) => !inside.stops.has(String(f.properties?.sid ?? "")),
+      );
       showHalte3d(
         map,
         {
           boxes: {
             type: "FeatureCollection",
-            features: [...trip.boxes.features, ...extra.boxes],
+            features: [...tripBoxes, ...inside.solid, ...extra.boxes],
           },
           jpo: {
             type: "FeatureCollection",
             features: [...trip.jpo.features, ...extra.jpo],
           },
         },
+        firstSymbol(map),
+      );
+      showIndoor(
+        map,
+        { type: "FeatureCollection", features: inside.shell },
+        { type: "FeatureCollection", features: inside.labels },
         firstSymbol(map),
       );
     };
@@ -1636,12 +1694,31 @@ export default function MapGL({
       file = f;
       draw();
     });
-    map.on("moveend", draw);
+    // the walk's camera moves every frame: rebuild at most every 450 ms,
+    // and once more when it settles
+    let wait: ReturnType<typeof setTimeout> | undefined;
+    let last = 0;
+    const later = () => {
+      clearTimeout(wait);
+      const now = performance.now();
+      if (now - last > 450) {
+        last = now;
+        draw();
+      } else wait = setTimeout(draw, 180);
+    };
+    map.on("moveend", later);
+    // a floor picked: redraw now
+    const unsub = useInside.subscribe((st, prev) => {
+      if (st.view && st.view.floor !== prev.view?.floor) draw();
+    });
     return () => {
       live = false;
-      map.off("moveend", draw);
+      clearTimeout(wait);
+      unsub();
+      map.off("moveend", later);
+      useInside.setState({ view: null });
     };
-  }, [ready, shown, stopsInfo, lite]);
+  }, [ready, shown, stopsInfo, indoor, lite]);
 
   // ── stops around you (the "around you" card) ────────────────────────────
   const around = useAround((st) => st.data);
@@ -1987,6 +2064,7 @@ export default function MapGL({
           top={trip ? 64 : 150}
         />
       )}
+      {!stage && <InsideBar lang={lang} top={trip ? 118 : 204} />}
 
       {/* callouts: the route explains itself on the map */}
       <div
@@ -2285,69 +2363,104 @@ export default function MapGL({
           <motion.div
             key="board"
             ref={boardEl}
-            initial={{
-              opacity: 0,
-              x: 40,
-              clipPath: "polygon(100% 0, 100% 0, 100% 100%, 100% 100%)",
-            }}
-            animate={{
-              opacity: 1,
-              x: 0,
-              clipPath: "polygon(0 0, 100% 0, 100% 100%, 0 100%)",
-            }}
-            exit={{ opacity: 0, x: 40 }}
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
             transition={{ type: "spring", stiffness: 380, damping: 30 }}
             data-guide-hide
-            className="pointer-events-auto absolute top-[150px] right-[68px] z-[5] w-44 border-l-4 border-[#33d6ff] bg-[#050b2e]/92 p-2 text-xs text-white shadow-[5px_5px_0_rgba(21,70,255,.7)]"
+            className="pointer-events-auto absolute left-3 z-[5] max-w-[min(15rem,calc(100%-5.5rem))] rounded-xl bg-[#050b2e]/90 text-xs text-white shadow-lg backdrop-blur"
+            style={{ top: trip ? 64 : 150 }}
           >
-            <p className="mb-1 truncate text-[10px] font-black tracking-[0.16em] text-[#33d6ff] uppercase">
-              {id("Coming to", "Menuju")} {firstRide.from.name}
-            </p>
-            <ul className="space-y-0.5">
-              <AnimatePresence initial={false}>
-                {board.slice(0, 4).map((a, i) => {
-                  const r = net.routes[a.route];
-                  return (
-                    <motion.li
-                      layout
-                      key={a.id}
-                      initial={{ opacity: 0, x: 12 }}
-                      animate={{ opacity: 1, x: 0 }}
-                      exit={{ opacity: 0, x: -12 }}
-                      transition={{
-                        type: "spring",
-                        stiffness: 420,
-                        damping: 32,
-                      }}
-                      className="flex items-center gap-1.5"
+            {/* folded: one line, out of the way of the map */}
+            <button
+              type="button"
+              onClick={() => setBoardOpen((o) => !o)}
+              aria-expanded={boardOpen}
+              className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left"
+            >
+              {(() => {
+                const a = board[0];
+                const r = net.routes[a.route];
+                const eta = (x: { etaSec: number }) =>
+                  x.etaSec < 45
+                    ? id("now", "tiba")
+                    : `${Math.round(x.etaSec / 60)}`;
+                return (
+                  <>
+                    <span
+                      className="shrink-0 rounded px-1 font-bold text-white"
+                      style={{ background: r.color }}
                     >
-                      <span className="w-3 font-black text-[#33d6ff] italic tabular-nums">
-                        {i + 1}
+                      {r.short}
+                    </span>
+                    <span className="font-bold tabular-nums">
+                      {eta(a)}
+                      {a.etaSec < 45 ? "" : ` ${id("min", "mnt")}`}
+                    </span>
+                    {board.length > 1 && (
+                      <span className="truncate text-white/60 tabular-nums">
+                        · {board.slice(1, 3).map(eta).join(" · ")}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => setGL({ follow: a.id })}
-                        className="slant px-1 font-bold text-white"
-                        style={{ "--sl-bg": r.color } as CSSProperties}
-                      >
-                        {r.short}
-                      </button>
-                      <span className="ml-auto font-bold tabular-nums">
-                        {a.etaSec < 45
-                          ? id("now", "tiba")
-                          : `${Math.round(a.etaSec / 60)} ${id("min", "mnt")}`}
-                      </span>
-                    </motion.li>
-                  );
-                })}
-              </AnimatePresence>
-            </ul>
-            <p className="mt-1 text-[10px] text-slate-400">
-              {id(
-                "schedule estimate · tap to follow",
-                "perkiraan jadwal · ketuk untuk ikuti",
-              )}
-            </p>
+                    )}
+                    <ChevronDown
+                      className={`ml-auto size-3.5 shrink-0 text-white/60 transition-transform ${boardOpen ? "rotate-180" : ""}`}
+                    />
+                  </>
+                );
+              })()}
+            </button>
+            {boardOpen && (
+              <div className="border-t border-white/10 px-2 pt-1.5 pb-2">
+                <p className="mb-1 truncate text-[10px] font-black tracking-[0.16em] text-[#33d6ff] uppercase">
+                  {id("Coming to", "Menuju")} {firstRide.from.name}
+                </p>
+                <ul className="space-y-0.5">
+                  <AnimatePresence initial={false}>
+                    {board.slice(0, 4).map((a, i) => {
+                      const r = net.routes[a.route];
+                      return (
+                        <motion.li
+                          layout
+                          key={a.id}
+                          initial={{ opacity: 0, x: 12 }}
+                          animate={{ opacity: 1, x: 0 }}
+                          exit={{ opacity: 0, x: -12 }}
+                          transition={{
+                            type: "spring",
+                            stiffness: 420,
+                            damping: 32,
+                          }}
+                          className="flex items-center gap-1.5"
+                        >
+                          <span className="w-3 font-black text-[#33d6ff] italic tabular-nums">
+                            {i + 1}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setGL({ follow: a.id })}
+                            className="slant px-1 font-bold text-white"
+                            style={{ "--sl-bg": r.color } as CSSProperties}
+                          >
+                            {r.short}
+                          </button>
+                          <span className="ml-auto font-bold tabular-nums">
+                            {a.etaSec < 45
+                              ? id("now", "tiba")
+                              : `${Math.round(a.etaSec / 60)} ${id("min", "mnt")}`}
+                          </span>
+                        </motion.li>
+                      );
+                    })}
+                  </AnimatePresence>
+                </ul>
+                <p className="mt-1 text-[10px] text-slate-400">
+                  {id(
+                    "schedule estimate · tap to follow",
+                    "perkiraan jadwal · ketuk untuk ikuti",
+                  )}
+                </p>
+              </div>
+            )}
           </motion.div>
         )}
       </AnimatePresence>

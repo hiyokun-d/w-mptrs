@@ -356,10 +356,12 @@
 }
 @keyframes w-mark-bob {
   from {
-    transform: translateY(8px) rotate(-6deg);
+    translate: 0 8px;
+    rotate: -6deg;
   }
   to {
-    transform: translateY(-10px) rotate(6deg);
+    translate: 0 -10px;
+    rotate: 6deg;
   }
 }
 .w-mark-you {
@@ -395,6 +397,217 @@
     transform: rotate(3deg);
   }
 }
+/* the umbrella's moods. The umbrella group carries its wind tilt as an
+   inline transform, so its animations use the separate rotate / translate
+   properties and add to the tilt instead of replacing it. */
+.w-mark-walk {
+  animation: w-mark-walk 0.8s ease-in-out infinite alternate;
+}
+@keyframes w-mark-walk {
+  from {
+    rotate: -5deg;
+    translate: 0 -6px;
+  }
+  to {
+    rotate: 5deg;
+    translate: 0 4px;
+  }
+}
+.w-mark-storm {
+  animation: w-mark-storm 0.35s ease-in-out infinite alternate;
+}
+@keyframes w-mark-storm {
+  from {
+    rotate: -7deg;
+  }
+  to {
+    rotate: 6deg;
+    translate: 6px 0;
+  }
+}
+.w-mark-ribs {
+  animation: w-mark-ribs 1.2s linear infinite;
+}
+@keyframes w-mark-ribs {
+  to {
+    rotate: 360deg;
+  }
+}
+.w-mark-quake {
+  animation: w-mark-quake 0.18s linear infinite;
+}
+@keyframes w-mark-quake {
+  25% {
+    translate: -4px 2px;
+  }
+  50% {
+    translate: 3px -2px;
+  }
+  75% {
+    translate: -2px -3px;
+  }
+}
+.w-mark-cloud {
+  animation: w-mark-cloud 9s ease-in-out infinite alternate;
+}
+@keyframes w-mark-cloud {
+  from {
+    translate: -46px 0;
+  }
+  to {
+    translate: 30px 0;
+  }
+}
+.w-mark-flash {
+  animation: w-mark-flash 4.5s linear infinite;
+}
+@keyframes w-mark-flash {
+  0%,
+  88%,
+  100% {
+    opacity: 0;
+  }
+  90% {
+    opacity: 0.55;
+  }
+  92% {
+    opacity: 0;
+  }
+  94% {
+    opacity: 0.35;
+  }
+}
+.w-mark-bolt {
+  animation: w-mark-bolt 4.5s linear infinite;
+}
+@keyframes w-mark-bolt {
+  0%,
+  86%,
+  100% {
+    opacity: 0;
+  }
+  89%,
+  96% {
+    opacity: 1;
+  }
+}
+.w-mark-heat,
+.w-mark-mist,
+.w-mark-gust {
+  animation: w-mark-drift 2.6s ease-in-out infinite alternate;
+  animation-delay: calc(var(--i) * -0.8s);
+}
+.w-mark-gust {
+  animation: w-mark-gust 1.4s ease-in infinite;
+  animation-delay: calc(var(--i) * -0.45s);
+}
+@keyframes w-mark-drift {
+  from {
+    translate: -14px 0;
+  }
+  to {
+    translate: 14px -4px;
+  }
+}
+@keyframes w-mark-gust {
+  from {
+    translate: -60px 0;
+    opacity: 0;
+  }
+  40% {
+    opacity: 0.7;
+  }
+  to {
+    translate: 120px 0;
+    opacity: 0;
+  }
+}
+.w-mark-ripple {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: w-mark-ripple 1.3s ease-out infinite;
+  animation-delay: calc(var(--i) * -0.6s);
+}
+@keyframes w-mark-ripple {
+  from {
+    scale: 0.3;
+    opacity: 1;
+  }
+  to {
+    scale: 1.4;
+    opacity: 0;
+  }
+}
+.w-mark-splash {
+  animation: w-mark-splash 0.9s ease-out infinite;
+  animation-delay: calc(var(--i) * -0.3s);
+}
+@keyframes w-mark-splash {
+  from {
+    translate: 0 0;
+    opacity: 0.9;
+  }
+  to {
+    translate: 0 -34px;
+    opacity: 0;
+  }
+}
+.w-mark-wheel {
+  animation: w-mark-bump 0.4s ease-in-out infinite alternate;
+}
+@keyframes w-mark-bump {
+  to {
+    translate: 0 -3px;
+  }
+}
+.w-mark-step {
+  animation: w-mark-step 1.6s linear infinite;
+  animation-delay: calc(var(--i) * -0.53s);
+}
+@keyframes w-mark-step {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  30% {
+    opacity: 1;
+  }
+}
+.w-mark-tick {
+  animation: w-mark-tick 2s steps(12) infinite;
+}
+@keyframes w-mark-tick {
+  to {
+    rotate: 360deg;
+  }
+}
+.w-mark-you-walk {
+  animation: w-mark-you-walk 0.4s ease-in-out infinite alternate;
+}
+@keyframes w-mark-you-walk {
+  to {
+    translate: 0 -8px;
+  }
+}
+/* tap & hold: the umbrella folds shut, then pops open again */
+.w-mark-fold .w-mark-canopy {
+  transform-origin: 256px 250px;
+  animation: w-mark-fold 0.9s cubic-bezier(0.5, 0, 0.3, 1.4);
+}
+@keyframes w-mark-fold {
+  40% {
+    scale: 0.25 1.15;
+  }
+}
+/* double tap: a twirl */
+.w-mark-twirl {
+  animation: w-mark-twirl 0.8s cubic-bezier(0.3, 0.9, 0.3, 1);
+}
+@keyframes w-mark-twirl {
+  to {
+    rotate: 360deg;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .w-mark-drop,
   .w-mark-sun,
@@ -402,7 +615,25 @@
   .w-mark-bob,
   .w-mark-you,
   .w-mark-alert,
-  .w-mark-shake {
+  .w-mark-shake,
+  .w-mark-walk,
+  .w-mark-storm,
+  .w-mark-ribs,
+  .w-mark-quake,
+  .w-mark-cloud,
+  .w-mark-flash,
+  .w-mark-bolt,
+  .w-mark-heat,
+  .w-mark-mist,
+  .w-mark-gust,
+  .w-mark-ripple,
+  .w-mark-splash,
+  .w-mark-wheel,
+  .w-mark-step,
+  .w-mark-tick,
+  .w-mark-you-walk,
+  .w-mark-fold .w-mark-canopy,
+  .w-mark-twirl {
     animation: none;
   }
 }
@@ -495,6 +726,42 @@
 }
 
 /* while the halte walk plays, the route's callouts step aside */
+/* children set their own visibility, so fade the whole box instead */
+[data-guide-hide] {
+  transition: opacity 0.25s;
+}
 .w-walking [data-guide-hide] {
-  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* station map: the ring around the step you're on, the walk marching */
+.w-st-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: w-st-ring 1.4s ease-out infinite;
+}
+@keyframes w-st-ring {
+  from {
+    scale: 0.6;
+    opacity: 0.9;
+  }
+  to {
+    scale: 1.6;
+    opacity: 0;
+  }
+}
+.w-st-march {
+  animation: w-st-march 0.8s linear infinite;
+}
+@keyframes w-st-march {
+  to {
+    stroke-dashoffset: calc(var(--k) * -10);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .w-st-ring,
+  .w-st-march {
+    animation: none;
+  }
 }

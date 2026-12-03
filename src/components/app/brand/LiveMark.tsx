@@ -4,19 +4,29 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useLite } from "@/lib/perf";
 import { chosen, useApp } from "@/lib/store/app";
 import { useLive } from "@/lib/store/live";
-import { type MarkState, markKey, markSky, markSvg, wibHour } from "./mark";
+import {
+  type MarkState,
+  markKey,
+  markSky,
+  markSvg,
+  type TripPhase,
+  wibHour,
+} from "./mark";
 
 /** the conditions the mark reacts to, from the app's live state */
 export function useMarkState(): MarkState {
   const here = useLive((s) => s.here);
   const warnings = useLive((s) => s.warnings.length);
+  const quakeAt = useLive((s) =>
+    s.quake && s.quake.mag >= 5 ? s.quake.at : 0,
+  );
   const loading = useApp((s) => s.loading);
   const trip = useApp((s) => s.trip);
   const mode = useApp((s) => s.mode);
   const result = useApp((s) => s.result);
   const choice = useApp((s) => s.choice);
   // grey only when the phone itself is offline; a sleeping research
-  // database (useCloud) changes nothing for the traveller
+  // database changes nothing for the traveller
   const [offline, setOffline] = useState(false);
   useEffect(() => {
     const upd = () => setOffline(!navigator.onLine);
@@ -28,29 +38,94 @@ export function useMarkState(): MarkState {
       window.removeEventListener("offline", upd);
     };
   }, []);
+  // a phone about to die: the umbrella droops (Chromium only; elsewhere no-op)
+  const [lowBattery, setLowBattery] = useState(false);
+  useEffect(() => {
+    const nav = navigator as Navigator & {
+      getBattery?: () => Promise<{
+        level: number;
+        charging: boolean;
+        addEventListener: (t: string, f: () => void) => void;
+        removeEventListener: (t: string, f: () => void) => void;
+      }>;
+    };
+    if (!nav.getBattery) return;
+    let off = () => {};
+    void nav
+      .getBattery()
+      .then((b) => {
+        const upd = () => setLowBattery(b.level < 0.15 && !b.charging);
+        upd();
+        b.addEventListener("levelchange", upd);
+        b.addEventListener("chargingchange", upd);
+        off = () => {
+          b.removeEventListener("levelchange", upd);
+          b.removeEventListener("chargingchange", upd);
+        };
+      })
+      .catch(() => {});
+    return () => off();
+  }, []);
   const [hour, setHour] = useState(() => wibHour());
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const id = setInterval(() => {
       setHour(wibHour());
       setNow(Date.now());
-    }, 60_000);
+    }, 30_000);
     return () => clearInterval(id);
   }, []);
   // a demo storm: the rain on the route being shown, not outside the window
-  const it = mode === "sim" ? chosen(result, trip?.choice ?? choice) : null;
-  const rain = it
-    ? Math.max(0, ...it.legs.map((g) => g.rain))
+  const shownIt = chosen(result, trip?.choice ?? choice);
+  const sim = mode === "sim" ? shownIt : null;
+  const rain = sim
+    ? Math.max(0, ...sim.legs.map((g) => g.rain))
     : (here?.now?.mmh ?? 0);
-  const arrived = !!trip && !!it && now > it.arrive;
+  // a rainbow when the rain has just stopped
+  const [lastWet, setLastWet] = useState(0);
+  const wet = rain >= 0.5;
+  useEffect(() => {
+    if (wet) setLastWet(Date.now());
+  }, [wet]);
+  const step = here?.bmkg[0];
+  const from = step?.windFrom?.toUpperCase() ?? "";
+  // on a trip: walking, waiting, riding or arrived, from the legs' times
+  let phase: TripPhase = "none";
+  if (trip && shownIt) {
+    if (now >= shownIt.arrive) phase = "arrived";
+    else {
+      const g = shownIt.legs.find((l) => now >= l.t0 && now < l.t1);
+      phase =
+        !g || g.kind === "walk" ? "walk" : g.kind === "wait" ? "wait" : "ride";
+    }
+  }
+  const cloud = here?.now
+    ? Math.max(here.now.cloudLow, here.now.cloudMid)
+    : (step?.cloud ?? 0);
   return {
     rain,
-    wind: here?.bmkg[0]?.windKmh ?? 0,
+    wind: here?.now?.windKmh ?? step?.windKmh ?? 0,
+    // the wind blows from where it comes from towards the other side
+    windSide: from.includes("E") && !from.includes("W") ? -1 : 1,
     hour,
+    feels: here?.now?.feelsC ?? null,
+    humidity: here?.now?.humidity ?? null,
+    cloud,
+    thunder:
+      /petir|thunder/i.test(`${step?.desc ?? ""} ${step?.descEn ?? ""}`) ||
+      ((here?.now?.cape ?? 0) >= 1500 && rain >= 2),
+    rainbow:
+      rain < 0.5 &&
+      lastWet > 0 &&
+      now - lastWet < 30 * 60_000 &&
+      hour >= 7 &&
+      hour < 17,
     loading,
     offline,
     alert: warnings > 0,
-    trip: trip ? (arrived ? "arrived" : "on") : "none",
+    quake: quakeAt > 0 && now - quakeAt < 60 * 60_000,
+    lowBattery,
+    trip: phase,
   };
 }
 
@@ -112,23 +187,63 @@ export function LiveMark({
     const id = setTimeout(() => setShake(0), 650);
     return () => clearTimeout(id);
   }, [shake]);
+  // tap: shake the rain off · double tap: twirl · hold: fold it shut and
+  // pop it open again
+  const [trick, setTrick] = useState<"" | "fold" | "twirl">("");
+  const hold = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const held = useRef(false);
+  const lastTap = useRef(0);
+  useEffect(() => {
+    if (!trick) return;
+    const id = setTimeout(() => setTrick(""), 950);
+    return () => clearTimeout(id);
+  }, [trick]);
+  const down = () => {
+    held.current = false;
+    hold.current = setTimeout(() => {
+      held.current = true;
+      setTrick("fold");
+      navigator.vibrate?.(12);
+    }, 450);
+  };
+  const up = () => {
+    if (hold.current) clearTimeout(hold.current);
+    if (held.current) return;
+    const t = Date.now();
+    if (t - lastTap.current < 320) {
+      setTrick("twirl");
+      lastTap.current = 0;
+    } else {
+      lastTap.current = t;
+      setShake((n) => n + 1);
+    }
+  };
 
   const status =
     st.trip === "arrived"
       ? "arrived"
       : st.loading
         ? "planning"
-        : st.rain >= 0.5
-          ? `rain ${st.rain.toFixed(0)} mm/h`
-          : "dry";
+        : st.thunder
+          ? "thunder"
+          : st.wind >= 40
+            ? "storm"
+            : st.rain >= 0.5
+              ? `rain ${st.rain.toFixed(0)} mm/h`
+              : st.rainbow
+                ? "rain just stopped"
+                : "dry";
   return (
     <button
       ref={box}
       type="button"
-      onClick={() => setShake((n) => n + 1)}
+      onPointerDown={down}
+      onPointerUp={up}
+      onPointerLeave={() => hold.current && clearTimeout(hold.current)}
+      onContextMenu={(e) => e.preventDefault()}
       aria-label={`${label} · ${status}`}
       title={`${label} · ${status}`}
-      className={`inline-block shrink-0 rounded-[22%] transition-transform duration-200 ease-out ${shake && !lite ? "w-mark-shake" : ""} ${className}`}
+      className={`inline-block shrink-0 rounded-[22%] transition-transform duration-200 ease-out ${shake && !lite ? "w-mark-shake" : ""} ${trick === "twirl" && !lite ? "w-mark-twirl" : ""} ${trick === "fold" && !lite ? "w-mark-fold" : ""} ${className}`}
       style={{ width: size, height: size }}
       // biome-ignore lint/security/noDangerouslySetInnerHtml: our own generated SVG
       dangerouslySetInnerHTML={{ __html: svg }}

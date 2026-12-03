@@ -19,6 +19,7 @@ import {
   sideOf,
   toLatLng,
 } from "@/lib/core/halte-scene";
+import { type IndoorFile, indoorModel, indoorWalk } from "@/lib/core/indoor";
 import type { LatLng } from "@/lib/core/polyline";
 import type { Itinerary, Leg } from "@/lib/core/router";
 import type { Lang } from "@/lib/i18n";
@@ -445,9 +446,24 @@ export function walkPlan(
   ri: number,
   dir: "in" | "out",
   info?: StopsInfo | null,
+  indoor?: IndoorFile | null,
 ): WalkPlan {
   // an access leg is a single point in the plan: draw the real footbridge
   const accessPath = (g: Leg): LatLng[] => {
+    // a station with an interior: entrance → gates → escalator → platform
+    const si = g.access ? indoor?.at[g.access.stop] : undefined;
+    if (indoor && si != null && indoor.sites[si].k !== 0) {
+      const m = indoorModel(indoor, si);
+      const into = g.access?.dir === "in";
+      const street: LatLng = into
+        ? [g.from.lat, g.from.lng]
+        : [g.to.lat, g.to.lng];
+      const plat: LatLng = into
+        ? [g.to.lat, g.to.lng]
+        : [g.from.lat, g.from.lng];
+      const w = indoorWalk(m, street, plat);
+      return into ? w : w.reverse();
+    }
     const j = g.access?.how === "jpo" ? info?.get(g.access.stop)?.j : undefined;
     if (!j) return g.path;
     const line = StopsInfo.jpoLines(j).sort((a, b) => lenM(b) - lenM(a))[0];
